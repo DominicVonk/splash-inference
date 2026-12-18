@@ -1,11 +1,17 @@
 #pragma once
 
 #include "metal/MetalBackend.hpp"
+#include "metal/abi/LatentExperts.h"
+#include "model/ElasticPool.hpp"
+#include "model/ExpertStoreStats.hpp"
+#include "model/GgufImage.hpp"
+#include "model/WeightSource.hpp"
 #include "ops/PagedKv.hpp"
 
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <span>
 
 namespace splash {
@@ -20,8 +26,24 @@ struct NemoDraftOptions final {
   uint32_t allowMask = 0;
   float invTemperature = 0.0f;
   uint64_t seed = 0;
+  float filterCutoffOffset = 0.0f;
+  bool gpuFilterLogits = false;
 };
 
+struct NemoFilteredLogits final {
+  float maxVal = 0.0f;
+  bool nonfinite = false;
+  bool overflow = false;
+  double sumExp = 0.0;
+  std::span<const TextCandidate> candidates;
+};
+
+struct NemoExpertStreaming final {
+  // 0 disables streaming (all routed experts stay resident).
+  uint64_t memoryBytes = 0;
+  // Minimum floor retained under pressure (0 -> automatic 85% floorShare).
+  uint64_t floorBytes = 0;
+};
 struct NemoLaneSubmit final {
   uint32_t lane = 0;
   std::span<const uint32_t> tokens;
@@ -41,12 +63,28 @@ public:
   static constexpr uint32_t maximumContext = 1048576;
   static constexpr uint32_t predictionDepth = 3;
   static constexpr uint32_t imagePatchPixels = 14;
+  static bool isResidentRoot(const std::filesystem::path &root);
+  static bool trunkIsQ8(const std::filesystem::path &directory);
   static std::string_view inspect(const std::filesystem::path &directory, bool vision);
-  static uint64_t requiredBytes(const std::filesystem::path &directory, uint32_t context, uint32_t lanes = 1);
+  static void inspectGguf(const std::filesystem::path &targetHeaders, bool vision,
+                          std::optional<gguf::WeightModes> *weights = nullptr);
+  static void inspectVisionGguf(const std::filesystem::path &visionDirectory, SourceContents contents);
+  static uint64_t minimumExpertMemoryBytes(const std::filesystem::path &directory);
+  static uint64_t totalExpertMemoryBytes(const std::filesystem::path &directory);
+  static uint64_t nonExpertBytes(const std::filesystem::path &directory, uint32_t context, uint32_t lanes = 1,
+                                 bool quantizeTrunk = false);
+  static uint64_t requiredBytes(const std::filesystem::path &directory, uint32_t context, uint32_t lanes = 1,
+                                bool quantizeTrunk = false, uint64_t expertMemoryBytes = 0);
   NemoChonk(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context, uint32_t chunk,
-            uint32_t imagePatches = 0, uint32_t lanes = 1);
+            uint32_t imagePatches = 0, uint32_t lanes = 1, bool quantizeTrunk = false,
+            NemoExpertStreaming expertStreaming = {});
   ~NemoChonk();
   WeightMemory &weightMemory() noexcept;
+  [[nodiscard]] std::span<ElasticPool *const> pools() noexcept;
+  [[nodiscard]] std::optional<ExpertStoreStats> expertStoreStats() const;
+  [[nodiscard]] bool streamsExperts() const noexcept;
+  [[nodiscard]] bool hasPredictor() const noexcept;
+  [[nodiscard]] metal::AllocationResult growExpertChunk(const metal::AllocationAdmission &admit);
   uint64_t visionArenaBytes() const noexcept;
   [[nodiscard]] uint32_t lanes() const noexcept;
   [[nodiscard]] uint32_t poolPages() const noexcept;
@@ -64,11 +102,16 @@ public:
   [[nodiscard]] uint32_t verifiedArgmax(uint32_t index, uint32_t lane = 0) const;
   [[nodiscard]] std::span<const float> verifiedLogits(uint32_t index, uint32_t lane = 0) const;
   [[nodiscard]] std::span<const float> draftLogits(uint32_t index, uint32_t lane = 0) const;
-  void commit(uint32_t acceptedProposals, uint32_t lane = 0);
-  void finishStep(uint32_t lane = 0);
+  [[nodiscard]] std::optional<NemoFilteredLogits> verifiedFiltered(uint32_t index, uint32_t lane = 0) const;
+  [[nodiscard]] std::optional<NemoFilteredLogits> draftFiltered(uint32_t index, uint32_t lane = 0) const;
+  void commit(uint32_t acceptedProposals, uint32_t lane = 0, bool copyLogits = true);
+  void finishStep(uint32_t lane = 0, bool copyLogits = true);
   [[nodiscard]] std::span<const float> logits(uint32_t lane = 0) const;
   [[nodiscard]] uint64_t pageBytes() const noexcept;
   static uint64_t pageBytes(uint32_t targetSparseLayers);
+  [[nodiscard]] uint64_t stateSnapshotBytes() const noexcept;
+  void captureState(uint32_t lane, std::span<uint8_t> dst) const;
+  void restoreState(uint32_t lane, uint32_t boundary, std::span<const uint8_t> src, bool predict);
   static constexpr uint32_t pageCount(uint32_t context) {
     // The engine reserves a complete verify block at the last position,
     // even for a target that uses only its first row.

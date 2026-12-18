@@ -15,6 +15,29 @@
 #define WIDE_WIDTH 3072u
 #define WIDE_WIDTH_FLASH 5632u
 
+// Streamed MXFP4 routed expert slot layout (w1 codes, w1 scales, w2 codes, w2 scales).
+// Stride adds one 16 KiB host page so direct F_NOCACHE pread lands page-aligned
+// in file and memory before an in-place memmove aligns slot base to 16 KiB.
+#define LATENT_W1_CODES_BYTES_FOR(W, H) ((H) * ((W) / 2u))
+#define LATENT_W1_SCALES_BYTES_FOR(W, H) ((H) * ((W) / 32u))
+#define LATENT_W2_CODES_BYTES_FOR(W, H) ((W) * ((H) / 2u))
+#define LATENT_W2_SCALES_BYTES_FOR(W, H) ((W) * ((H) / 32u))
+#define LATENT_W1_SCALES_OFF_FOR(W, H) LATENT_W1_CODES_BYTES_FOR(W, H)
+#define LATENT_W2_CODES_OFF_FOR(W, H) (LATENT_W1_CODES_BYTES_FOR(W, H) + LATENT_W1_SCALES_BYTES_FOR(W, H))
+#define LATENT_W2_SCALES_OFF_FOR(W, H) (LATENT_W2_CODES_OFF_FOR(W, H) + LATENT_W2_CODES_BYTES_FOR(W, H))
+#define LATENT_EXPERT_SLOT_BYTES_FOR(W, H) (LATENT_W2_SCALES_OFF_FOR(W, H) + LATENT_W2_SCALES_BYTES_FOR(W, H))
+#define LATENT_EXPERT_SLOT_STRIDE_FOR(W, H) (LATENT_EXPERT_SLOT_BYTES_FOR(W, H) + 16384u)
+#define LATENT_W1_CODES_BYTES LATENT_W1_CODES_BYTES_FOR(LATENT_WIDTH, LATENT_HIDDEN)
+#define LATENT_W1_SCALES_BYTES LATENT_W1_SCALES_BYTES_FOR(LATENT_WIDTH, LATENT_HIDDEN)
+#define LATENT_W2_CODES_BYTES LATENT_W2_CODES_BYTES_FOR(LATENT_WIDTH, LATENT_HIDDEN)
+#define LATENT_W2_SCALES_BYTES LATENT_W2_SCALES_BYTES_FOR(LATENT_WIDTH, LATENT_HIDDEN)
+#define LATENT_W1_SCALES_OFF LATENT_W1_SCALES_OFF_FOR(LATENT_WIDTH, LATENT_HIDDEN)
+#define LATENT_W2_CODES_OFF LATENT_W2_CODES_OFF_FOR(LATENT_WIDTH, LATENT_HIDDEN)
+#define LATENT_W2_SCALES_OFF LATENT_W2_SCALES_OFF_FOR(LATENT_WIDTH, LATENT_HIDDEN)
+#define LATENT_EXPERT_SLOT_BYTES LATENT_EXPERT_SLOT_BYTES_FOR(LATENT_WIDTH, LATENT_HIDDEN)
+#define LATENT_EXPERT_SLOT_STRIDE LATENT_EXPERT_SLOT_STRIDE_FOR(LATENT_WIDTH, LATENT_HIDDEN)
+#define LATENT_EXPERT_MAX_CHUNKS 64u
+
 #define TEXT_ALLOW_END 1u
 #define TEXT_ALLOW_END_THINK 2u
 #define TEXT_ALLOW_CALL 4u
@@ -22,9 +45,27 @@
 #define TEXT_ALLOW_ALL 16u
 #define TEXT_ALLOW_MASKED 32u
 
+#define TEXT_MAX_CANDIDATES 2048u
+#define TEXT_FILTER_GROUPS 256u
+
 struct TextProjectionParams {
   uint32_t inputs;
   uint32_t outputs;
+  uint32_t rows;
+};
+
+struct TextSplit2Params {
+  uint32_t inputs;
+  uint32_t out0;
+  uint32_t out1;
+  uint32_t rows;
+};
+
+struct TextSplit3Params {
+  uint32_t inputs;
+  uint32_t out0;
+  uint32_t out1;
+  uint32_t out2;
   uint32_t rows;
 };
 
@@ -37,6 +78,33 @@ struct TextArgmaxParams {
   uint32_t seed_lo;
   uint32_t seed_hi;
   uint32_t write_logits;
+  uint32_t row_masks[8];
+};
+
+struct TextLogitsFilterRow {
+  uint32_t allow_mask;
+  float inv_temperature;
+  float cutoff_offset;
+  uint32_t collect_candidates;
+};
+
+struct TextLogitsFilterParams {
+  uint32_t outputs;
+  uint32_t rows;
+  uint32_t groups;
+  uint32_t max_candidates;
+};
+
+struct TextLogitsSummary {
+  float max_val;
+  uint32_t nonfinite;
+  uint32_t count;
+  uint32_t overflow;
+};
+
+struct TextCandidate {
+  uint32_t id;
+  float score;
 };
 
 struct TextArgmaxReduceParams {

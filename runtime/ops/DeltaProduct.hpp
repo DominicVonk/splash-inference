@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstdint>
+#include <span>
 
 namespace splash::ops {
 
@@ -24,6 +25,13 @@ struct DeltaProductBuffers final {
   std::array<metal::MetalBuffer, 3> projected;
   std::array<metal::MetalBuffer, 3> convolved;
   metal::MetalBuffer strength, decay, gate, recurrent, output;
+};
+
+struct DeltaBatchLane final {
+  DeltaProductState *state = nullptr;
+  uint32_t rowOffset = 0;
+  uint32_t rows = 0;
+  bool capture = false;
 };
 
 // A token applies one decay and three rank-one state updates per head.
@@ -46,6 +54,11 @@ public:
   static void add(metal::CommandGraph &graph, const DeltaProductWeights &weights, DeltaProductState &state,
                   const DeltaProductBuffers &buffers, uint32_t rows, bool capture = false, uint32_t heads = GDP_HEADS,
                   float decayLowerBound = -__builtin_inff());
+  // Batched short-row (rows <= 8 per lane) packed GDP across up to 8 lanes in
+  // 2 dispatches total (delta_conv_carry_qkv_batch + delta_product_gate_batch).
+  static void addBatch(metal::CommandGraph &graph, const DeltaProductWeights &weights,
+                       std::span<const DeltaBatchLane> lanes, const DeltaProductBuffers &buffers, uint32_t totalRows,
+                       uint32_t heads = GDP_HEADS, float decayLowerBound = -__builtin_inff());
   // A verified prefix selects its final row's snapshot slot without copying.
   static void commit(DeltaProductState &state, uint32_t acceptedRows, uint32_t heads = GDP_HEADS);
 };

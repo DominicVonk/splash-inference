@@ -17,7 +17,6 @@ ROOT = Path(__file__).resolve().parents[3]
 UNUSABLE = {
     "NemoChonk-Nano-95B-A7B": {
         "--max-cache-disk",
-        "--expert-memory",
         "--kv-format",
         "--activations",
         "--verify-rows",
@@ -31,14 +30,12 @@ UNUSABLE = {
         "--cached-states",
         "--disable-ane",
         "--recalibrate-ane",
-        "--weights",
         "--ple-memory",
         "--ple-file-cache",
         "--loop-adapter",
     },
     "NemoChonk-Flash-422B-A24B": {
         "--max-cache-disk",
-        "--expert-memory",
         "--kv-format",
         "--activations",
         "--verify-rows",
@@ -52,7 +49,6 @@ UNUSABLE = {
         "--cached-states",
         "--disable-ane",
         "--recalibrate-ane",
-        "--weights",
         "--ple-memory",
         "--ple-file-cache",
         "--loop-adapter",

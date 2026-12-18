@@ -112,14 +112,20 @@ updates a model with Text only on as its `--language-only` installation, and
 lists the model installed so alone as it lists one installed without it;
 deleting it in the app removes every installation of the model.
 
-## NemoChonk Nano Preview
+## NemoChonk Preview
 
 Use the [Nano checkpoint](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
 or [Flash checkpoint](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview),
-or point `--model-dir` at a local copy. The directory needs `params.json`,
-`tekken.json` and all `consolidated-*.safetensors` shards (4 shards for Nano,
-13 shards for Flash). The same shards contain the vision encoder and the
-predictor.
+point `--model-dir` at a local copy, or serve a Nano `nemochonk` GGUF release
+such as [unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF)
+(`:UD-Q8_K_XL` BF16 trunk + MXFP4 experts, or `:UD-Q4_K_XL` Q8_0 trunk + MXFP4
+experts). Native Mistral checkpoints need `params.json`, `tekken.json` and all
+`consolidated-*.safetensors` shards (4 shards for Nano, 13 shards for Flash);
+the same shards contain the vision encoder and the predictor. GGUF installs
+automatically derive Tekken v15 tokenization from the GGUF header and pair
+companion `mtp-*.gguf` predictors (optional; direct target decode runs when
+absent) and `mmproj-*.gguf` Pixtral vision projectors (`BF16` preferred over
+`F16`).
 
 ```sh
 ./splash serve --model mistralai/NemoChonk-Nano-95B-A7B-Preview \
@@ -127,6 +133,8 @@ predictor.
 
 ./splash serve --model mistralai/NemoChonk-Flash-422B-A24B-Preview \
   --model-dir "$FLASH_DIR" --offline --max-context 1048576
+
+./splash serve --model unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-Q4_K_XL
 ```
 
 The Metal engine keeps the weights and KV in unified memory. At full
@@ -136,19 +144,34 @@ Flash, plus the memory macOS and other applications need. A smaller
 encoder. Up to eight requests can decode concurrently via
 `--max-concurrent-requests` (default 4); each lane keeps its own recurrent
 state while sharing batched weight passes and the in-memory KV page pool.
-Additional requests queue. There is no SSD spill, prefix reuse, external draft
-or LoRA adapter for this target.
+Additional requests queue. Hybrid in-memory prefix caching snapshots the
+recurrent GDP states, target/predictor KV pages and last readout at shared
+system-prompt and turn boundaries so follow-up turns and shared prompts skip
+re-prefilling matched prefixes. There is no SSD spill, external draft or LoRA
+adapter for this target.
 
 The target alternates gated delta products and sparse multi-query attention.
 After the first 2,048 positions each query selects up to 2,048 keys from
 its entire causal history. Target KV and index caches store block-scaled
 FP8 E4M3 codes with per-128-channel power-of-two scales, while predictor KV
-stays BF16. The routed experts use the original MXFP4 codes. For
+stays BF16. The routed experts use the original MXFP4 codes. By default
+(`--weights original`), the linear trunk stays in unquantized BF16; pass
+`--weights auto` to load the dense/GDP/attention/FFN trunk projections as
+symmetric block-32 Q8_0 (~3 GiB lower memory and faster decode) while keeping
+embeddings, the target LM head, expert routers, indexer head weights, norms and
+vision encoder in BF16. `--expert-memory` (`auto`, `off`, or a size such as
+`28G`) streams the routed MXFP4 expert layers (29 for Nano, 37 for Flash) from
+the checkpoint shards through an ARC GPU cache (overlapped with each layer's
+mixer and shared FFN via shortcut routing, with next-layer read-ahead during
+prefill), fitting Nano on 64 GiB Macs (~39 GiB Metal memory at `--expert-memory
+28G --weights auto`) and Flash on smaller Apple Silicon Macs. On Macs whose budget holds the full checkpoint, `auto` keeps
+all experts resident. For
 unconstrained text generation (both greedy and sampled) the built-in
-predictor proposes up to three tokens using a draft-only Q4 shadow copy of
-the LM head; target verification runs exact BF16 and retains the recurrent
-state of the accepted prefix (with lossless rejection sampling when
-`temperature > 0`). Grammar constraints, penalties and image prompts use
+predictor adapts its proposal depth up to three tokens using a draft-only Q4
+shadow copy of the LM head (and switches to direct batched target decode at
+four or more active lanes); target verification runs exact BF16 and retains
+the recurrent state of the accepted prefix (with lossless rejection sampling
+when `temperature > 0`). Grammar constraints, penalties and image prompts use
 target-only decoding.
 
 The server uses Tekken v15 for chat and tool history. Direct answers and

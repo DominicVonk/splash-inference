@@ -32,6 +32,8 @@ struct DeltaScanParams {
   uint32_t strength_offset;
   uint32_t decay_stride;
   uint32_t decay_offset;
+  uint32_t gate_stride;
+  uint32_t gate_offset;
   uint32_t heads;
   float decay_lower_bound;
 };
@@ -52,4 +54,29 @@ struct DeltaGateParams {
   uint32_t gate_stride;
   uint32_t gate_offset;
   uint32_t heads;
+};
+
+#define GDP_MAX_BATCH_LANES 8u
+
+struct DeltaLaneMeta {
+  uint32_t row_offset;
+  uint32_t rows;
+  uint32_t snapshots;
+  uint32_t read_slot;
+};
+
+struct DeltaBatchConvParams {
+  uint32_t lanes;
+  uint32_t heads;
+  uint32_t input_stride;
+  float query_scale;
+  DeltaLaneMeta lane[GDP_MAX_BATCH_LANES];
+};
+
+struct DeltaBatchScanParams {
+  uint32_t lanes;
+  uint32_t heads;
+  uint32_t input_stride;
+  float decay_lower_bound;
+  DeltaLaneMeta lane[GDP_MAX_BATCH_LANES];
 };

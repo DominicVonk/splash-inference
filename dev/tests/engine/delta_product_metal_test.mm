@@ -83,6 +83,38 @@ struct Fixture {
 
 float value(const MetalBuffer &b, uint32_t i) { return widenBfloat16(static_cast<const uint16_t *>(b.contents())[i]); }
 
+// With an identity tap and equal positive columns, every normalized key
+// has the same value. Alternating row scales exposes a stale or early sum.
+void verifyRowNormalization(Fixture &f) {
+  constexpr uint32_t rows = 1024;
+  auto state = f.initial();
+  auto w = f.weights;
+  auto b = f.buffers;
+  b.packed = sharedBuffer(f.backend, uint64_t{rows} * GDP_PACKED_WIDTH * 2);
+  auto *input = static_cast<uint16_t *>(b.packed.contents());
+  for (uint32_t r = 0; r < rows; ++r)
+    std::fill_n(input + r * GDP_PACKED_WIDTH, GDP_PACKED_WIDTH, roundBfloat16(r % 2 ? 4.0F : 0.25F));
+  for (uint32_t i = 0; i < 3; ++i) {
+    const auto width = DeltaProduct::widths[i];
+    b.convolved[i] = sharedBuffer(f.backend, uint64_t{rows} * width * 4);
+    w.convolution[i] = sharedBuffer(f.backend, width * GDP_TAPS * 2);
+    auto *weights = static_cast<uint16_t *>(w.convolution[i].contents());
+    for (uint32_t j = 0; j < width * GDP_TAPS; ++j)
+      weights[j] = roundBfloat16(j % GDP_TAPS == GDP_TAPS - 1 ? 1.0F : 0.0F);
+  }
+  b.recurrent = sharedBuffer(f.backend, rows * GDP_OUTPUT * 4);
+  b.output = sharedBuffer(f.backend, rows * GDP_OUTPUT * 2);
+  for (const auto count : {rows, 8u}) {
+    CommandGraph graph;
+    DeltaProduct::add(graph, w, state, b, count);
+    static_cast<void>(f.backend.submitCommandAsync(graph.dispatches()).wait());
+    const auto *keys = static_cast<const float *>(b.convolved[1].contents());
+    const float expected = 1.0F / std::sqrt(float(GDP_KEY));
+    for (uint32_t i = 0; i < count * GDP_K; ++i)
+      require(std::abs(keys[i] - expected) < 1e-5F, "another row changed key normalization");
+  }
+}
+
 void verify(Fixture &f) {
   auto full = f.initial();
   f.run(full, 0, Fixture::rows);
@@ -167,6 +199,86 @@ void verify(Fixture &f) {
     require(std::equal(reference.begin(), reference.end(), pOut), "packed GDP projection changed output");
     require(!std::memcmp(full.memory.contents(), packedState.memory.contents(), DeltaProduct::stateBytes),
             "packed GDP projection changed state");
+
+    // Verify fused short-batch packed path (delta_conv_carry_qkv + delta_product_gate)
+    // across chunking and speculative capture/commit.
+    auto runPacked = [&](DeltaProductState &st, uint32_t offset, uint32_t count, bool cap = false) {
+      DeltaProductBuffers sub = pb;
+      sub.packed = f.backend.view(packedBuf, uint64_t{offset} * GDP_PACKED_WIDTH * 2,
+                                  uint64_t{count} * GDP_PACKED_WIDTH * 2);
+      sub.output = f.backend.view(pb.output, uint64_t{offset} * GDP_OUTPUT * 2, uint64_t{count} * GDP_OUTPUT * 2);
+      CommandGraph g;
+      DeltaProduct::add(g, w, st, sub, count, cap);
+      static_cast<void>(f.backend.submitCommandAsync(g.dispatches()).wait());
+    };
+    auto packedSplit = f.initial();
+    std::memset(pb.output.contents(), 0, pb.output.sizeBytes());
+    runPacked(packedSplit, 0, 4);
+    runPacked(packedSplit, 4, 1);
+    runPacked(packedSplit, 5, 4);
+    require(std::equal(reference.begin(), reference.end(), pOut), "fused packed short-batch changed output");
+    require(!std::memcmp(full.memory.contents(), packedSplit.memory.contents(), DeltaProduct::stateBytes),
+            "fused packed short-batch changed state");
+    for (uint32_t kept = 1; kept <= 4; ++kept) {
+      auto ps = f.initial(4);
+      std::memset(pb.output.contents(), 0, pb.output.sizeBytes());
+      runPacked(ps, 0, 3);
+      runPacked(ps, 3, 4, true);
+      DeltaProduct::commit(ps, kept);
+      runPacked(ps, 3 + kept, Fixture::rows - 3 - kept);
+      require(!std::memcmp(full.memory.contents(), ps.memory.contents(), DeltaProduct::stateBytes),
+              "fused packed rollback changed state");
+      require(std::equal(reference.begin(), reference.end(), pOut), "fused packed rollback changed output");
+    }
+
+    // Verify batched multi-lane packed GDP (3 ragged lanes of 1, 4, 4 rows with
+    // mixed capture and non-zero read slot) matches single-lane DeltaProduct::add bit-exact.
+    {
+      constexpr uint32_t laneRows[3] = {1u, 4u, 4u};
+      constexpr bool laneCap[3] = {false, true, false};
+      std::array<DeltaProductState, 3> refStates = {f.initial(4), f.initial(4), f.initial(4)};
+      std::array<DeltaProductState, 3> batchStates = {f.initial(4), f.initial(4), f.initial(4)};
+      // Seed lane 1 and lane 2 with prior state (and non-zero read slot on lane 2).
+      runPacked(refStates[1], 0, 2);
+      runPacked(batchStates[1], 0, 2);
+      runPacked(refStates[2], 0, 3, true);
+      runPacked(batchStates[2], 0, 3, true);
+      DeltaProduct::commit(refStates[2], 2);
+      DeltaProduct::commit(batchStates[2], 2);
+
+      auto refOutBuf = sharedBuffer(f.backend, GDP_OUTPUT * Fixture::rows * 2);
+      auto batchOutBuf = sharedBuffer(f.backend, GDP_OUTPUT * Fixture::rows * 2);
+      uint32_t off = 0;
+      std::array<DeltaBatchLane, 3> bl{};
+      for (uint32_t l = 0; l < 3; ++l) {
+        DeltaProductBuffers sub = pb;
+        sub.packed = f.backend.view(packedBuf, uint64_t{off} * GDP_PACKED_WIDTH * 2,
+                                    uint64_t{laneRows[l]} * GDP_PACKED_WIDTH * 2);
+        sub.output = f.backend.view(refOutBuf, uint64_t{off} * GDP_OUTPUT * 2, uint64_t{laneRows[l]} * GDP_OUTPUT * 2);
+        CommandGraph rg;
+        DeltaProduct::add(rg, w, refStates[l], sub, laneRows[l], laneCap[l]);
+        static_cast<void>(f.backend.submitCommandAsync(rg.dispatches()).wait());
+        bl[l] = {&batchStates[l], off, laneRows[l], laneCap[l]};
+        off += laneRows[l];
+      }
+      DeltaProductBuffers bb = pb;
+      bb.output = batchOutBuf;
+      CommandGraph bg;
+      DeltaProduct::addBatch(bg, w, bl, bb, Fixture::rows);
+      static_cast<void>(f.backend.submitCommandAsync(bg.dispatches()).wait());
+      require(!std::memcmp(refOutBuf.contents(), batchOutBuf.contents(), refOutBuf.sizeBytes()),
+              "batched multi-lane GDP output mismatch");
+      for (uint32_t l = 0; l < 3; ++l) {
+        const uint32_t slots = laneCap[l] ? laneRows[l] : 1u;
+        require(!std::memcmp(refStates[l].memory.contents(), batchStates[l].memory.contents(),
+                             slots * DeltaProduct::stateBytes),
+                "batched multi-lane GDP state memory mismatch");
+        for (uint32_t j = 0; j < 3; ++j)
+          require(!std::memcmp(refStates[l].history[j].contents(), batchStates[l].history[j].contents(),
+                               slots * DeltaProduct::widths[j] * (GDP_TAPS - 1) * 2),
+                  "batched multi-lane GDP carry history mismatch");
+      }
+    }
   }
 
   CommandGraph refused;
@@ -294,6 +406,7 @@ int main(int argc, char **argv) {
     Fixture f(backend);
     verify(f);
     verifyFlash(backend);
+    verifyRowNormalization(f);
     std::cout << "delta product (Nano + Flash 40-head clamped) passed\n";
     return 0;
   } catch (const std::exception &error) {
