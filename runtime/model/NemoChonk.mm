@@ -56,10 +56,10 @@ constexpr NemoChonkConfig kNanoConfig{
              .mtpShortcutMoe = true},
     .decayLowerBound = -INFINITY,
     .residentFloorBytes = 62ULL << 30,
-    .residentQ8FloorBytes = 59ULL << 30,
+    .residentQ8FloorBytes = 58ULL << 30,
     .nonExpertBytes = 16ULL << 30,
-    .nonExpertQ8Bytes = 13ULL << 30,
-    .perLaneBytes = 128ULL << 20,
+    .nonExpertQ8Bytes = 12ULL << 30,
+    .perLaneBytes = 224ULL << 20,
 };
 
 constexpr NemoChonkConfig kFlashConfig{
@@ -76,10 +76,10 @@ constexpr NemoChonkConfig kFlashConfig{
              .mtpShortcutMoe = false},
     .decayLowerBound = -20.0f,
     .residentFloorBytes = 252ULL << 30,
-    .residentQ8FloorBytes = 239ULL << 30,
+    .residentQ8FloorBytes = 237ULL << 30,
     .nonExpertBytes = 46ULL << 30,
-    .nonExpertQ8Bytes = 33ULL << 30,
-    .perLaneBytes = 256ULL << 20,
+    .nonExpertQ8Bytes = 31ULL << 30,
+    .perLaneBytes = 448ULL << 20,
 };
 
 uint32_t expertLayersFor(const NemoChonkConfig &cfg) noexcept {
@@ -323,7 +323,7 @@ public:
       result.layers.push_back(loadLayer(i));
     }
     result.readout = reader("wide_residual_readout.", "norm.");
-    result.output = matrix("output", NemoChonk::vocabulary, t.dim);
+    result.output = trunkMatrix("output", NemoChonk::vocabulary, t.dim);
     result.draftOutput = draftHead("output", NemoChonk::vocabulary, t.dim);
     const std::string p = "mtp_layers.0.";
     auto norm = [&](const std::string &name) { return tensor(name + ".weight", {t.dim}); };
@@ -921,9 +921,7 @@ public:
     result.layers.reserve(kGgufBlocks.size());
     for (size_t b = 0; b < kGgufBlocks.size(); ++b) result.layers.push_back(loadBlock(b));
     result.readout = reader(target_, "hc_head_read.weight", "output_norm.weight");
-    result.output = {tensorBf16(target_, "output.weight", {WIDE_WIDTH, NemoChonk::vocabulary},
-                                NemoChonk::vocabulary, WIDE_WIDTH, true),
-                     NemoChonk::vocabulary, WIDE_WIDTH};
+    result.output = trunkMatrix(target_, "output.weight", NemoChonk::vocabulary, WIDE_WIDTH);
     if (hasPred) {
       result.draftOutput = draftHead(target_, "output.weight", NemoChonk::vocabulary, WIDE_WIDTH);
       const std::string p = "blk.40.";
@@ -1680,7 +1678,7 @@ struct NemoChonk::Impl final {
   bool hasPredictor = true;
   Weights weights;
   ops::HybridText text;
-  static constexpr uint32_t verifyRows = 1 + predictionDepth;
+  static constexpr uint32_t verifyRows = 1 + maxExternalProposals;
 
   struct ImageRow {
     uint32_t offset, count;
@@ -1920,8 +1918,10 @@ struct NemoChonk::Impl final {
         throw std::invalid_argument("invalid or duplicate NemoChonk lane");
       seenMask |= 1u << item.lane;
       const auto &L = lanes[item.lane];
-      if (L.pending || item.proposals > predictionDepth ||
-          (item.proposals && (!hasPredictor || !L.predict || !L.used || !item.last || item.tokens.size() != 1)))
+      if (L.pending || item.proposals > predictionDepth || item.externalProposals > maxExternalProposals ||
+          (item.proposals && item.externalProposals) ||
+          (item.proposals && (!hasPredictor || !L.predict || !L.used || !item.last || item.tokens.size() != 1)) ||
+          (item.externalProposals && (!L.used || !item.last || item.tokens.size() != 1 + item.externalProposals)))
         throw std::invalid_argument("invalid prediction command");
       if (item.tokens.size() > capacity - totalRows || item.proposals > capacity - totalRows - item.tokens.size())
         throw std::invalid_argument("NemoChonk batch exceeds workspace capacity");
@@ -1947,8 +1947,9 @@ struct NemoChonk::Impl final {
       std::memcpy(targetIdPtr + totalRows, item.tokens.data(), item.tokens.size_bytes());
       L.batchRowOffset = totalRows;
       L.batchRows = rows;
-      L.pending = item.proposals;
-      L.verifyCount = item.last ? (item.proposals + 1) : 0;
+      const uint32_t pendingProps = item.proposals ? item.proposals : item.externalProposals;
+      L.pending = pendingProps;
+      L.verifyCount = item.last ? (pendingProps + 1) : 0;
       L.verifyOffset = 0;
       L.usedGpuArgmax = false;
       L.hasLogits = false;
@@ -2206,7 +2207,7 @@ struct NemoChonk::Impl final {
         for (const auto &item : batch) {
           if (!item.last) continue;
           const auto &L = lanes[item.lane];
-          const uint32_t firstRow = item.proposals ? L.batchRowOffset : (L.batchRowOffset + L.batchRows - 1);
+          const uint32_t firstRow = (item.proposals || item.externalProposals) ? L.batchRowOffset : (L.batchRowOffset + L.batchRows - 1);
           for (uint32_t r = 0; r < L.verifyCount; ++r) idxPtr[outRow++] = firstRow + r;
         }
         text.gatherRows(graph, batchReadout, gatherIndices, draftHidden, totalVerifyRows);
@@ -2335,6 +2336,7 @@ metal::AllocationResult NemoChonk::growExpertChunk(const metal::AllocationAdmiss
 }
 uint64_t NemoChonk::visionArenaBytes() const noexcept { return impl_->encoder ? impl_->encoder->arenaBytes() : 0; }
 uint32_t NemoChonk::lanes() const noexcept { return impl_->numLanes; }
+uint32_t NemoChonk::context() const noexcept { return impl_->context; }
 uint32_t NemoChonk::poolPages() const noexcept { return impl_->poolPages; }
 
 void NemoChonk::reset(bool predict, uint32_t lane) {
