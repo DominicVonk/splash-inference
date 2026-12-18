@@ -12,6 +12,10 @@
 #define LATENT_HIDDEN_FLASH 7168u
 #define LATENT_EXPERTS 512u
 #define LATENT_ROUTES 10u
+
+// Each thread stages one column of a 32-value MXFP4 block.
+#define LATENT_EXPAND_TILE 32u
+#define LATENT_CONTRACT_TILE 64u
 #define WIDE_WIDTH 3072u
 #define WIDE_WIDTH_FLASH 5632u
 
