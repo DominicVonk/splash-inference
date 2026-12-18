@@ -606,30 +606,37 @@ kernel void sparse_round(device const bfloat *input [[buffer(0)]], device bfloat
 
 // Single-row MTP decode indexer scorer: direct register dot product over
 // coalesced 128-byte FP8 keys, no threadgroup staging or barrier.
-kernel void sparse_token_scores_row1(device const bfloat *queries [[buffer(0)]],
-                                     device const uchar *keys [[buffer(1)]],
-                                     device const uchar *key_scales [[buffer(2)]],
-                                     device const bfloat *weights [[buffer(3)]],
-                                     device float *scores [[buffer(4)]],
-                                     device const uint *pages [[buffer(5)]],
-                                     constant SparseRows &p [[buffer(6)]],
-                                     uint group [[threadgroup_position_in_grid]],
-                                     uint lane [[thread_index_in_simdgroup]],
-                                     uint sg [[simdgroup_index_in_threadgroup]]) {
+template<uint IndexHeads>
+inline void sparse_token_scores_row1_impl(device const bfloat *queries, device const uchar *keys,
+                                          device const uchar *key_scales, device const bfloat *weights,
+                                          device float *scores, device const uint *pages, constant SparseRows &p,
+                                          uint group, uint lane, uint sg) {
   const uint key0 = group * 32;
   const uint end = p.first_position + 1;
   if (key0 >= end) return;
   const uint block_keys = min(32u, end - key0);
-  constexpr float kInvSqrt = 1.0f / 22.627416997969522f;
+  const float inv_sqrt = rsqrt(float(IndexHeads * SPARSE_INDEX_WIDTH));
   device const bfloat4 *qr = reinterpret_cast<device const bfloat4 *>(queries);
   const float4 q0 = float4(qr[0 * 32 + lane]);
   const float4 q1 = float4(qr[1 * 32 + lane]);
   const float4 q2 = float4(qr[2 * 32 + lane]);
   const float4 q3 = float4(qr[3 * 32 + lane]);
-  const float w0 = float(weights[0]) * kInvSqrt;
-  const float w1 = float(weights[1]) * kInvSqrt;
-  const float w2 = float(weights[2]) * kInvSqrt;
-  const float w3 = float(weights[3]) * kInvSqrt;
+  const float w0 = float(weights[0]) * inv_sqrt;
+  const float w1 = float(weights[1]) * inv_sqrt;
+  const float w2 = float(weights[2]) * inv_sqrt;
+  const float w3 = float(weights[3]) * inv_sqrt;
+  float4 q4 = 0, q5 = 0, q6 = 0, q7 = 0;
+  float w4 = 0, w5 = 0, w6 = 0, w7 = 0;
+  if constexpr (IndexHeads == 8u) {
+    q4 = float4(qr[4 * 32 + lane]);
+    q5 = float4(qr[5 * 32 + lane]);
+    q6 = float4(qr[6 * 32 + lane]);
+    q7 = float4(qr[7 * 32 + lane]);
+    w4 = float(weights[4]) * inv_sqrt;
+    w5 = float(weights[5]) * inv_sqrt;
+    w6 = float(weights[6]) * inv_sqrt;
+    w7 = float(weights[7]) * inv_sqrt;
+  }
   for (uint j = 0; j < 8; ++j) {
     const uint k_local = sg * 8 + j;
     if (k_local >= block_keys) break;
@@ -637,49 +644,63 @@ kernel void sparse_token_scores_row1(device const bfloat *queries [[buffer(0)]],
     const uint packed = reinterpret_cast<device const uint *>(keys + ulong(slot) * SPARSE_INDEX_WIDTH)[lane];
     const float scale = as_type<float>(uint(key_scales[slot]) << 23);
     const float4 kv = decode_fp8_e4m3_4(packed, scale);
-    const float d0 = simd_sum(dot(q0, kv));
-    const float d1 = simd_sum(dot(q1, kv));
-    const float d2 = simd_sum(dot(q2, kv));
-    const float d3 = simd_sum(dot(q3, kv));
-    if (!lane)
-      scores[key0 + k_local] = max(0.0f, d0) * w0 + max(0.0f, d1) * w1 + max(0.0f, d2) * w2 + max(0.0f, d3) * w3;
+    float total = max(0.0f, simd_sum(dot(q0, kv))) * w0 + max(0.0f, simd_sum(dot(q1, kv))) * w1 +
+                  max(0.0f, simd_sum(dot(q2, kv))) * w2 + max(0.0f, simd_sum(dot(q3, kv))) * w3;
+    if constexpr (IndexHeads == 8u) {
+      total += max(0.0f, simd_sum(dot(q4, kv))) * w4 + max(0.0f, simd_sum(dot(q5, kv))) * w5 +
+               max(0.0f, simd_sum(dot(q6, kv))) * w6 + max(0.0f, simd_sum(dot(q7, kv))) * w7;
+    }
+    if (!lane) scores[key0 + k_local] = total;
   }
 }
 
-// Multi-row decode / small-batch indexer scorer (rows >= 2): 4 query rows x 4
-// heads = 16 query vectors against 64 FP8 keys in one 16x64x128 MPP matmul.
+kernel void sparse_token_scores_row1(device const bfloat *queries [[buffer(0)]], device const uchar *keys [[buffer(1)]],
+                                     device const uchar *key_scales [[buffer(2)]], device const bfloat *weights [[buffer(3)]],
+                                     device float *scores [[buffer(4)]], device const uint *pages [[buffer(5)]],
+                                     constant SparseRows &p [[buffer(6)]], uint group [[threadgroup_position_in_grid]],
+                                     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  sparse_token_scores_row1_impl<4u>(queries, keys, key_scales, weights, scores, pages, p, group, lane, sg);
+}
+
+kernel void sparse_token_scores_row1_h8(device const bfloat *queries [[buffer(0)]], device const uchar *keys [[buffer(1)]],
+                                        device const uchar *key_scales [[buffer(2)]], device const bfloat *weights [[buffer(3)]],
+                                        device float *scores [[buffer(4)]], device const uint *pages [[buffer(5)]],
+                                        constant SparseRows &p [[buffer(6)]], uint group [[threadgroup_position_in_grid]],
+                                        uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  sparse_token_scores_row1_impl<8u>(queries, keys, key_scales, weights, scores, pages, p, group, lane, sg);
+}
+
+// Multi-row decode / small-batch indexer scorer (rows >= 2): 16 query vectors
+// (4 rows x 4 heads for Nano, 2 rows x 8 heads for Flash) against 64 FP8 keys
+// in one 16x64x128 MPP matmul.
 struct SparseScoreDecodeTile {
-  alignas(16) bfloat q[4 * SPARSE_INDEX_HEADS * SPARSE_INDEX_WIDTH];
+  alignas(16) bfloat q[16 * SPARSE_INDEX_WIDTH];
   union {
     alignas(16) bfloat k[64 * SPARSE_INDEX_WIDTH];
-    alignas(16) float prod[4 * SPARSE_INDEX_HEADS * 64];
+    alignas(16) float prod[16 * 64];
   };
   uint slots[64];
 };
 
-kernel void sparse_token_scores_decode(device const bfloat *queries [[buffer(0)]],
-                                       device const uchar *keys [[buffer(1)]],
-                                       device const uchar *key_scales [[buffer(2)]],
-                                       device const bfloat *weights [[buffer(3)]],
-                                       device float *scores [[buffer(4)]],
-                                       device const uint *pages [[buffer(5)]],
-                                       constant SparseRows &p [[buffer(6)]],
-                                       uint2 group [[threadgroup_position_in_grid]],
-                                       uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup SparseScoreDecodeTile tile;
-  const uint row0 = group.y * 4;
+template<uint IndexHeads>
+inline void sparse_token_scores_decode_impl(device const bfloat *queries, device const uchar *keys,
+                                            device const uchar *key_scales, device const bfloat *weights,
+                                            device float *scores, device const uint *pages, constant SparseRows &p,
+                                            uint2 group, uint tid, threadgroup SparseScoreDecodeTile &tile) {
+  constexpr uint kRowsPerTg = 16u / IndexHeads;
+  constexpr uint kRowQuads = IndexHeads * SPARSE_INDEX_WIDTH / 8u;
+  const uint row0 = group.y * kRowsPerTg;
   if (row0 >= p.rows) return;
-  const uint live = min(4u, p.rows - row0);
+  const uint live = min(kRowsPerTg, p.rows - row0);
   const uint key0 = group.x * 64;
   const uint end = p.first_position + row0 + live;
   if (key0 >= end) return;
 
-  // Load up to 4 query rows (4 * 512 / 8 = 256 uint4s = 2 per thread).
-  for (uint i = tid; i < 4 * (SPARSE_INDEX_HEADS * SPARSE_INDEX_WIDTH / 8); i += 128) {
-    const uint r = i / 64;
+  for (uint i = tid; i < 16u * (SPARSE_INDEX_WIDTH / 8u); i += 128) {
+    const uint r = i / kRowQuads;
     reinterpret_cast<threadgroup uint4 *>(tile.q)[i] =
         r < live ? reinterpret_cast<device const uint4 *>(
-                       queries + ulong(row0 + r) * SPARSE_INDEX_HEADS * SPARSE_INDEX_WIDTH)[i % 64]
+                       queries + ulong(row0 + r) * IndexHeads * SPARSE_INDEX_WIDTH)[i % kRowQuads]
                  : uint4(0);
   }
   if (tid < 64) {
@@ -725,51 +746,65 @@ kernel void sparse_token_scores_decode(device const bfloat *queries [[buffer(0)]
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  constexpr float kInvSqrt = 1.0f / 22.627416997969522f;
+  const float inv_sqrt = rsqrt(float(IndexHeads * SPARSE_INDEX_WIDTH));
   for (uint i = tid; i < live * 64; i += 128) {
     const uint r = i / 64, k_local = i % 64;
     if (key0 + k_local >= end) continue;
     float sum = 0.0f;
 #pragma unroll
-    for (uint h = 0; h < SPARSE_INDEX_HEADS; ++h)
-      sum += max(0.0f, tile.prod[(r * SPARSE_INDEX_HEADS + h) * 64 + k_local]) *
-             float(weights[(row0 + r) * SPARSE_INDEX_HEADS + h]);
-    scores[ulong(row0 + r) * p.score_stride + key0 + k_local] = sum * kInvSqrt;
+    for (uint h = 0; h < IndexHeads; ++h)
+      sum += max(0.0f, tile.prod[(r * IndexHeads + h) * 64 + k_local]) *
+             float(weights[(row0 + r) * IndexHeads + h]);
+    scores[ulong(row0 + r) * p.score_stride + key0 + k_local] = sum * inv_sqrt;
   }
 }
 
-// Prefill indexer scorer (rows >= 16): 16 query rows x 4 heads = 64 contiguous
-// query vectors against 64 FP8 keys in ONE 64x64x128 MPP matmul; products
-// alias k_stage so threadgroup memory stays at 16 KiB (2 TGs/core).
+kernel void sparse_token_scores_decode(device const bfloat *queries [[buffer(0)]], device const uchar *keys [[buffer(1)]],
+                                       device const uchar *key_scales [[buffer(2)]], device const bfloat *weights [[buffer(3)]],
+                                       device float *scores [[buffer(4)]], device const uint *pages [[buffer(5)]],
+                                       constant SparseRows &p [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]],
+                                       uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup SparseScoreDecodeTile tile;
+  sparse_token_scores_decode_impl<4u>(queries, keys, key_scales, weights, scores, pages, p, group, tid, tile);
+}
+
+kernel void sparse_token_scores_decode_h8(device const bfloat *queries [[buffer(0)]], device const uchar *keys [[buffer(1)]],
+                                          device const uchar *key_scales [[buffer(2)]], device const bfloat *weights [[buffer(3)]],
+                                          device float *scores [[buffer(4)]], device const uint *pages [[buffer(5)]],
+                                          constant SparseRows &p [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]],
+                                          uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup SparseScoreDecodeTile tile;
+  sparse_token_scores_decode_impl<8u>(queries, keys, key_scales, weights, scores, pages, p, group, tid, tile);
+}
+
+// Prefill indexer scorer: 64 contiguous query vectors (16 rows x 4 heads for
+// Nano, 8 rows x 8 heads for Flash) against 64 FP8 keys in ONE 64x64x128 MPP
+// matmul; products alias k_stage so threadgroup memory stays at 16 KiB.
 struct SparseScorePrefillTile {
   union {
     alignas(16) bfloat k[64 * SPARSE_INDEX_WIDTH];
     alignas(16) float prod[64 * 64];
   };
-  float w[16 * SPARSE_INDEX_HEADS];
+  float w[64];
   uint slots[64];
 };
 
-kernel void sparse_token_scores_prefill(device bfloat *queries [[buffer(0)]],
-                                        device const uchar *keys [[buffer(1)]],
-                                        device const uchar *key_scales [[buffer(2)]],
-                                        device const bfloat *weights [[buffer(3)]],
-                                        device float *scores [[buffer(4)]],
-                                        device const uint *pages [[buffer(5)]],
-                                        constant SparseRows &p [[buffer(6)]],
-                                        uint2 group [[threadgroup_position_in_grid]],
-                                        uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup SparseScorePrefillTile tile;
-  const uint row0 = min(group.y * 16, p.rows - 16);
+template<uint IndexHeads>
+inline void sparse_token_scores_prefill_impl(device bfloat *queries, device const uchar *keys,
+                                             device const uchar *key_scales, device const bfloat *weights,
+                                             device float *scores, device const uint *pages, constant SparseRows &p,
+                                             uint2 group, uint tid, threadgroup SparseScorePrefillTile &tile) {
+  constexpr uint kRowsPerTg = 64u / IndexHeads;
+  const uint row0 = min(group.y * kRowsPerTg, p.rows - kRowsPerTg);
   const uint key0 = group.x * 64;
-  const uint end = p.first_position + row0 + 16;
+  const uint end = p.first_position + row0 + kRowsPerTg;
   if (key0 >= end) return;
 
-  constexpr float kInvSqrt = 1.0f / 22.627416997969522f;
+  const float inv_sqrt = rsqrt(float(IndexHeads * SPARSE_INDEX_WIDTH));
   if (tid < 64) {
     const uint key = key0 + tid;
     tile.slots[tid] = key < end ? sparse_address(pages, key) : 0u;
-    tile.w[tid] = float(weights[ulong(row0) * SPARSE_INDEX_HEADS + tid]) * kInvSqrt;
+    tile.w[tid] = float(weights[ulong(row0) * IndexHeads + tid]) * inv_sqrt;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -796,7 +831,7 @@ kernel void sparse_token_scores_prefill(device bfloat *queries [[buffer(0)]],
 
   constexpr auto desc = matmul2d_descriptor(64, 64, 128, false, true, false, matmul2d_descriptor::mode::multiply);
   matmul2d<desc, execution_simdgroups<4>> op;
-  auto q_t = tensor(queries + ulong(row0) * SPARSE_INDEX_HEADS * SPARSE_INDEX_WIDTH,
+  auto q_t = tensor(queries + ulong(row0) * IndexHeads * SPARSE_INDEX_WIDTH,
                     dextents<int, 2>{128, 64}, array<int, 2>{1, 128})
                  .template slice<128, 64>(0, 0);
   auto k_t = tensor(tile.k, dextents<int, 2>{128, 64}, array<int, 2>{1, 128}).template slice<128, 64>(0, 0);
@@ -812,16 +847,33 @@ kernel void sparse_token_scores_prefill(device bfloat *queries [[buffer(0)]],
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  for (uint i = tid; i < 16 * 64; i += 128) {
+  for (uint i = tid; i < kRowsPerTg * 64; i += 128) {
     const uint r = i / 64, k_local = i % 64;
     if (key0 + k_local >= end) continue;
     float sum = 0.0f;
 #pragma unroll
-    for (uint h = 0; h < SPARSE_INDEX_HEADS; ++h)
-      sum += max(0.0f, tile.prod[(r * SPARSE_INDEX_HEADS + h) * 64 + k_local]) *
-             tile.w[r * SPARSE_INDEX_HEADS + h];
+    for (uint h = 0; h < IndexHeads; ++h)
+      sum += max(0.0f, tile.prod[(r * IndexHeads + h) * 64 + k_local]) * tile.w[r * IndexHeads + h];
     scores[ulong(row0 + r) * p.score_stride + key0 + k_local] = sum;
   }
+}
+
+kernel void sparse_token_scores_prefill(device bfloat *queries [[buffer(0)]], device const uchar *keys [[buffer(1)]],
+                                        device const uchar *key_scales [[buffer(2)]], device const bfloat *weights [[buffer(3)]],
+                                        device float *scores [[buffer(4)]], device const uint *pages [[buffer(5)]],
+                                        constant SparseRows &p [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]],
+                                        uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup SparseScorePrefillTile tile;
+  sparse_token_scores_prefill_impl<4u>(queries, keys, key_scales, weights, scores, pages, p, group, tid, tile);
+}
+
+kernel void sparse_token_scores_prefill_h8(device bfloat *queries [[buffer(0)]], device const uchar *keys [[buffer(1)]],
+                                           device const uchar *key_scales [[buffer(2)]], device const bfloat *weights [[buffer(3)]],
+                                           device float *scores [[buffer(4)]], device const uint *pages [[buffer(5)]],
+                                           constant SparseRows &p [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]],
+                                           uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup SparseScorePrefillTile tile;
+  sparse_token_scores_prefill_impl<8u>(queries, keys, key_scales, weights, scores, pages, p, group, tid, tile);
 }
 
 // LayerNorm of a query's input or a key. Each thread owns every 128th value.
@@ -875,10 +927,12 @@ inline void sparse_mqa_core(device bfloat *query, device const uchar *keys, devi
                             device const uchar *values, device const uchar *value_scales,
                             device const uint *positions, device bfloat *output, device float *partials,
                             device float2 *meta, device const uint *pages, constant SparseRows &p,
-                            uint2 group, uint tid, uint lane, uint sg, threadgroup SparseMqaTile &tile) {
+                            uint3 group, uint tid, uint lane, uint sg, threadgroup SparseMqaTile &tile) {
   const uint split = Split ? group.x : 0u;
   const uint splits = Split ? p.splits : 1u;
   const uint row = group.y;
+  const uint head0 = group.z * 16u;
+  const uint q_heads = p.query_heads ? p.query_heads : SPARSE_QUERY_HEADS;
   const uint end = p.first_position + row + 1;
   const uint total_keys = min(end, SPARSE_KEYS);
   const uint per_split = ((total_keys + splits - 1) / splits + 31u) & ~31u;
@@ -887,13 +941,13 @@ inline void sparse_mqa_core(device bfloat *query, device const uchar *keys, devi
 
   if (j_start >= j_end) {
     if constexpr (Split) {
-      if (tid < SPARSE_QUERY_HEADS)
-        meta[(ulong(row) * splits + split) * SPARSE_QUERY_HEADS + tid] = float2(-INFINITY, 0.0f);
+      if (tid < 16u)
+        meta[(ulong(row) * splits + split) * q_heads + head0 + tid] = float2(-INFINITY, 0.0f);
     }
     return;
   }
 
-  if (tid < SPARSE_QUERY_HEADS) {
+  if (tid < 16u) {
     tile.row_max[tid] = -INFINITY;
     tile.row_sum[tid] = 0.0f;
   }
@@ -902,7 +956,7 @@ inline void sparse_mqa_core(device bfloat *query, device const uchar *keys, devi
   constexpr auto qk_desc = matmul2d_descriptor(16, 32, 64, false, true, false,
                                                matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<qk_desc, execution_simdgroups<4>> qk_op;
-  auto q_tensor = tensor(query + ulong(row) * SPARSE_QUERY_HEADS * SPARSE_MQA_WIDTH,
+  auto q_tensor = tensor(query + (ulong(row) * q_heads + head0) * SPARSE_MQA_WIDTH,
                          dextents<int, 2>{256, 16}, array<int, 2>{1, 256});
   auto kv_tensor = tensor(tile.kv, dextents<int, 2>{128, 32}, array<int, 2>{1, 128});
   auto q0 = q_tensor.template slice<64, 16>(0, 0);
@@ -1038,9 +1092,9 @@ inline void sparse_mqa_core(device bfloat *query, device const uchar *keys, devi
 
   if constexpr (Split) {
     const ulong slot_base = ulong(row) * splits + split;
-    if (tid < SPARSE_QUERY_HEADS)
-      meta[slot_base * SPARSE_QUERY_HEADS + tid] = float2(tile.row_max[tid], tile.row_sum[tid]);
-    device float *dst = partials + slot_base * SPARSE_QUERY_HEADS * SPARSE_MQA_WIDTH;
+    if (tid < 16u)
+      meta[slot_base * q_heads + head0 + tid] = float2(tile.row_max[tid], tile.row_sum[tid]);
+    device float *dst = partials + (slot_base * q_heads + head0) * SPARSE_MQA_WIDTH;
 #pragma unroll
     for (ushort i = 0; i < o_acc0.get_capacity(); ++i) {
       if (!o_acc0.is_valid_element(i)) continue;
@@ -1049,7 +1103,7 @@ inline void sparse_mqa_core(device bfloat *query, device const uchar *keys, devi
       dst[idx[1] * SPARSE_MQA_WIDTH + 128u + idx[0]] = o_acc1[i];
     }
   } else {
-    device bfloat *dst = output + ulong(row) * SPARSE_QUERY_HEADS * SPARSE_MQA_WIDTH;
+    device bfloat *dst = output + (ulong(row) * q_heads + head0) * SPARSE_MQA_WIDTH;
 #pragma unroll
     for (ushort i = 0; i < o_acc0.get_capacity(); ++i) {
       if (!o_acc0.is_valid_element(i)) continue;
@@ -1064,7 +1118,7 @@ inline void sparse_mqa_core(device bfloat *query, device const uchar *keys, devi
 kernel void sparse_mqa_bf16(device bfloat *query [[buffer(0)]], device const uchar *keys [[buffer(1)]],
                             device const uchar *values [[buffer(2)]], device const uint *positions [[buffer(3)]],
                             device bfloat *output [[buffer(4)]], device const uint *pages [[buffer(5)]],
-                            constant SparseRows &p [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]],
+                            constant SparseRows &p [[buffer(6)]], uint3 group [[threadgroup_position_in_grid]],
                             uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
                             uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup SparseMqaTile tile;
@@ -1076,7 +1130,7 @@ kernel void sparse_mqa_fp8(device bfloat *query [[buffer(0)]], device const ucha
                            device const uchar *key_scales [[buffer(2)]], device const uchar *values [[buffer(3)]],
                            device const uchar *value_scales [[buffer(4)]], device const uint *positions [[buffer(5)]],
                            device bfloat *output [[buffer(6)]], device const uint *pages [[buffer(7)]],
-                           constant SparseRows &p [[buffer(8)]], uint2 group [[threadgroup_position_in_grid]],
+                           constant SparseRows &p [[buffer(8)]], uint3 group [[threadgroup_position_in_grid]],
                            uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
                            uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup SparseMqaTile tile;
@@ -1088,7 +1142,7 @@ kernel void sparse_mqa_split_bf16(device bfloat *query [[buffer(0)]], device con
                                   device const uchar *values [[buffer(2)]], device const uint *positions [[buffer(3)]],
                                   device float *partials [[buffer(4)]], device float2 *meta [[buffer(5)]],
                                   device const uint *pages [[buffer(6)]], constant SparseRows &p [[buffer(7)]],
-                                  uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                                  uint3 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                                   uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup SparseMqaTile tile;
   sparse_mqa_core<true, false>(query, keys, nullptr, values, nullptr, positions, nullptr, partials, meta, pages, p,
@@ -1100,7 +1154,7 @@ kernel void sparse_mqa_split_fp8(device bfloat *query [[buffer(0)]], device cons
                                  device const uchar *value_scales [[buffer(4)]],
                                  device const uint *positions [[buffer(5)]], device float *partials [[buffer(6)]],
                                  device float2 *meta [[buffer(7)]], device const uint *pages [[buffer(8)]],
-                                 constant SparseRows &p [[buffer(9)]], uint2 group [[threadgroup_position_in_grid]],
+                                 constant SparseRows &p [[buffer(9)]], uint3 group [[threadgroup_position_in_grid]],
                                  uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
                                  uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup SparseMqaTile tile;
@@ -1113,23 +1167,24 @@ kernel void sparse_mqa_reduce(device const float *partials [[buffer(0)]], device
                               uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
   const uint head = group.x, row = group.y;
   const uint splits = p.splits;
+  const uint q_heads = p.query_heads ? p.query_heads : SPARSE_QUERY_HEADS;
   float max_val = -INFINITY;
   for (uint s = 0; s < splits; ++s) {
-    const float2 m = meta[(ulong(row) * splits + s) * SPARSE_QUERY_HEADS + head];
+    const float2 m = meta[(ulong(row) * splits + s) * q_heads + head];
     if (m.y > 0.0f) max_val = max(max_val, m.x);
   }
   float sum = 0.0f;
   float acc = 0.0f;
   for (uint s = 0; s < splits; ++s) {
     const ulong base = ulong(row) * splits + s;
-    const float2 m = meta[base * SPARSE_QUERY_HEADS + head];
+    const float2 m = meta[base * q_heads + head];
     if (m.y > 0.0f) {
       const float scale = exp(m.x - max_val);
       sum += m.y * scale;
-      acc += partials[(base * SPARSE_QUERY_HEADS + head) * SPARSE_MQA_WIDTH + tid] * scale;
+      acc += partials[(base * q_heads + head) * SPARSE_MQA_WIDTH + tid] * scale;
     }
   }
-  output[(ulong(row) * SPARSE_QUERY_HEADS + head) * SPARSE_MQA_WIDTH + tid] = bfloat(acc / sum);
+  output[(ulong(row) * q_heads + head) * SPARSE_MQA_WIDTH + tid] = bfloat(acc / sum);
 }
 
 // The predictor keeps unquantized keys and values. Its index is still FP8.

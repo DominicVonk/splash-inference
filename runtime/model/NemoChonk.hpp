@@ -26,11 +26,13 @@ struct NemoDraftOptions final {
 class NemoChonk final {
 public:
   static constexpr std::string_view family = "NemoChonk-Nano-95B-A7B";
+  static constexpr std::string_view flashFamily = "NemoChonk-Flash-422B-A24B";
   static constexpr uint32_t vocabulary = 262144;
   static constexpr uint32_t maximumContext = 1048576;
   static constexpr uint32_t predictionDepth = 3;
   static constexpr uint32_t imagePatchPixels = 14;
-  static void inspect(const std::filesystem::path &directory, bool vision);
+  static std::string_view inspect(const std::filesystem::path &directory, bool vision);
+  static uint64_t requiredBytes(const std::filesystem::path &directory, uint32_t context);
   NemoChonk(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context, uint32_t chunk, uint32_t imagePatches = 0);
   ~NemoChonk();
   WeightMemory &weightMemory() noexcept;
@@ -48,7 +50,8 @@ public:
   [[nodiscard]] std::span<const float> draftLogits(uint32_t index) const;
   void commit(uint32_t acceptedProposals);
   [[nodiscard]] std::span<const float> logits() const;
-  static uint64_t pageBytes();
+  [[nodiscard]] uint64_t pageBytes() const noexcept;
+  static uint64_t pageBytes(uint32_t targetSparseLayers);
   static constexpr uint32_t pageCount(uint32_t context) {
     // The engine reserves a complete verify block at the last position,
     // even for a target that uses only its first row.

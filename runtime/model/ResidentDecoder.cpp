@@ -276,10 +276,8 @@ struct ResidentDecoder::Sequence final {
   }
 };
 
-uint64_t ResidentDecoder::requiredBytes(uint32_t context) {
-  // Upper bound for this fixed layout: the four shards, draft shadow head,
-  // command scratch and recurrent state, and the layer-major page store.
-  return (62ULL << 30) + NemoChonk::pageCount(context) * NemoChonk::pageBytes();
+uint64_t ResidentDecoder::requiredBytes(const std::filesystem::path &directory, uint32_t context) {
+  return NemoChonk::requiredBytes(directory, context);
 }
 
 ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
@@ -291,7 +289,7 @@ ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesy
 ResidentDecoder::~ResidentDecoder() = default;
 
 uint64_t ResidentDecoder::bytesPerPage(kv::PageForm form) const noexcept {
-  return form == kv::PageForm::Full ? NemoChonk::pageBytes() : 0;
+  return form == kv::PageForm::Full ? model_.pageBytes() : 0;
 }
 
 metal::AllocationResult ResidentDecoder::allocateExtent(uint32_t extent, kv::PageForm form) {

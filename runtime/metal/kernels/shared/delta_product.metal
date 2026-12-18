@@ -55,7 +55,7 @@ kernel void delta_carry(device const bfloat *x [[buffer(0)]],
 }
 
 // Fused Q/K/V depthwise convolution + SiLU + L2 norm over the packed GDP input
-// buffer (1 dispatch per layer instead of 3). Grid.x = 24(Q) + 72(K) + 72(V) = 168.
+// buffer (1 dispatch per layer instead of 3). Grid.x = heads * (1 + 2 * GDP_STEPS).
 kernel void delta_conv_qkv(device const bfloat *packed [[buffer(0)]],
                            device const bfloat *hist_q [[buffer(1)]],
                            device const bfloat *hist_k [[buffer(2)]],
@@ -71,8 +71,12 @@ kernel void delta_conv_qkv(device const bfloat *packed [[buffer(0)]],
                            uint tid [[thread_index_in_threadgroup]],
                            uint lane [[thread_index_in_simdgroup]],
                            uint sg [[simdgroup_index_in_threadgroup]]) {
-  constexpr uint kQHeads = GDP_HEADS;                 // 24
-  constexpr uint kKHeads = GDP_HEADS * GDP_STEPS;     // 72
+  const uint kQHeads = p.heads;
+  const uint kKHeads = p.heads * GDP_STEPS;
+  const uint q_width = p.heads * GDP_KEY;
+  const uint k_width = kKHeads * GDP_KEY;
+  const uint v_width = kKHeads * GDP_VALUE;
+  const uint packed_stride = p.input_stride;
   device const bfloat *history;
   device const bfloat *weights;
   device float *out;
@@ -80,18 +84,18 @@ kernel void delta_conv_qkv(device const bfloat *packed [[buffer(0)]],
   float q_scale;
   if (group.x < kQHeads) {
     history = hist_q; weights = w_q; out = out_q;
-    width = GDP_Q; input_offset = GDP_PACKED_Q_OFFSET;
+    width = q_width; input_offset = 0u;
     column = group.x * GDP_KEY + tid;
     q_scale = p.query_scale;
   } else if (group.x < kQHeads + kKHeads) {
     history = hist_k; weights = w_k; out = out_k;
-    width = GDP_K; input_offset = GDP_PACKED_K_OFFSET;
+    width = k_width; input_offset = q_width;
     column = (group.x - kQHeads) * GDP_KEY + tid;
     q_scale = 1.0f;
   } else {
     if (tid >= GDP_VALUE) return;
     history = hist_v; weights = w_v; out = out_v;
-    width = GDP_V; input_offset = GDP_PACKED_V_OFFSET;
+    width = v_width; input_offset = q_width + k_width;
     column = (group.x - kQHeads - kKHeads) * GDP_VALUE + tid;
     q_scale = 0.0f;
   }
@@ -100,7 +104,7 @@ kernel void delta_conv_qkv(device const bfloat *packed [[buffer(0)]],
     const uint row = group.y + j;
     const float val = row < GDP_TAPS - 1
                           ? float(history[(p.read_slot * (GDP_TAPS - 1) + row) * width + column])
-                          : float(packed[ulong(row - (GDP_TAPS - 1)) * GDP_PACKED_WIDTH + input_offset + column]);
+                          : float(packed[ulong(row - (GDP_TAPS - 1)) * packed_stride + input_offset + column]);
     sum += val * float(weights[column * GDP_TAPS + j]);
   }
   float value = float(bfloat(sum / (1.0f + exp(-sum))));
@@ -122,14 +126,18 @@ kernel void delta_carry_qkv(device const bfloat *packed [[buffer(0)]],
                             device bfloat *hist_v [[buffer(3)]],
                             constant DeltaConvParams &p [[buffer(4)]],
                             uint gcol [[thread_position_in_grid]]) {
+  const uint q_width = p.heads * GDP_KEY;
+  const uint k_width = p.heads * GDP_STEPS * GDP_KEY;
+  const uint v_width = p.heads * GDP_STEPS * GDP_VALUE;
+  const uint packed_stride = p.input_stride;
   device bfloat *history;
   uint width, input_offset, column;
-  if (gcol < GDP_Q) {
-    history = hist_q; width = GDP_Q; input_offset = GDP_PACKED_Q_OFFSET; column = gcol;
-  } else if (gcol < GDP_Q + GDP_K) {
-    history = hist_k; width = GDP_K; input_offset = GDP_PACKED_K_OFFSET; column = gcol - GDP_Q;
+  if (gcol < q_width) {
+    history = hist_q; width = q_width; input_offset = 0u; column = gcol;
+  } else if (gcol < q_width + k_width) {
+    history = hist_k; width = k_width; input_offset = q_width; column = gcol - q_width;
   } else {
-    history = hist_v; width = GDP_V; input_offset = GDP_PACKED_V_OFFSET; column = gcol - GDP_Q - GDP_K;
+    history = hist_v; width = v_width; input_offset = q_width + k_width; column = gcol - q_width - k_width;
   }
   bfloat carry[GDP_TAPS - 1];
   for (uint j = 0; j < GDP_TAPS - 1; ++j)
@@ -140,7 +148,7 @@ kernel void delta_carry_qkv(device const bfloat *packed [[buffer(0)]],
       const uint row = end + j;
       history[(slot * (GDP_TAPS - 1) + j) * width + column] =
           row < GDP_TAPS - 1 ? carry[row]
-                             : packed[ulong(row - (GDP_TAPS - 1)) * GDP_PACKED_WIDTH + input_offset + column];
+                             : packed[ulong(row - (GDP_TAPS - 1)) * packed_stride + input_offset + column];
     }
   }
 }
@@ -176,7 +184,8 @@ kernel void delta_product(device const float4 *query [[buffer(0)]],
                           uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup DeltaStage stage;
   constexpr uint kGroupsPerHead = GDP_VALUE / kDeltaRows;
-  constexpr uint kStateQuads = GDP_OUTPUT * GDP_KEY / 4;
+  const uint gdp_heads = p.heads;
+  const uint state_quads = (gdp_heads * GDP_VALUE) * GDP_KEY / 4;
   const uint head = group / kGroupsPerHead;
   const uint v_base = (group % kGroupsPerHead) * kDeltaRows;
   const uint v_local = sg * 4 + (lane >> 3);
@@ -184,10 +193,10 @@ kernel void delta_product(device const float4 *query [[buffer(0)]],
   const uint k_lane = lane & 7u;
   const uint state_quad = (head * GDP_VALUE + v) * (GDP_KEY / 4) + k_lane * 4;
 
-  float4 m0 = state[ulong(p.read_slot) * kStateQuads + state_quad + 0];
-  float4 m1 = state[ulong(p.read_slot) * kStateQuads + state_quad + 1];
-  float4 m2 = state[ulong(p.read_slot) * kStateQuads + state_quad + 2];
-  float4 m3 = state[ulong(p.read_slot) * kStateQuads + state_quad + 3];
+  float4 m0 = state[ulong(p.read_slot) * state_quads + state_quad + 0];
+  float4 m1 = state[ulong(p.read_slot) * state_quads + state_quad + 1];
+  float4 m2 = state[ulong(p.read_slot) * state_quads + state_quad + 2];
+  float4 m3 = state[ulong(p.read_slot) * state_quads + state_quad + 3];
 
   const float a = -exp(float(log_a[head]));
   const float b_head = float(bias[head]);
@@ -202,14 +211,14 @@ kernel void delta_product(device const float4 *query [[buffer(0)]],
       const uint rem = i % (GDP_STEPS * 32);
       const uint j = rem / 32;
       const uint q_idx = rem % 32;
-      const ulong step = (ulong(start + t) * GDP_HEADS + head) * GDP_STEPS + j;
+      const ulong step = (ulong(start + t) * gdp_heads + head) * GDP_STEPS + j;
       reinterpret_cast<threadgroup float4 *>(stage.k)[i] = key[step * 32 + q_idx];
     }
     // Stage queries: count * 32 float4s (up to 256 float4s).
     for (uint i = tid; i < count * 32; i += 128) {
       const uint t = i / 32;
       const uint q_idx = i % 32;
-      const ulong r = ulong(start + t) * GDP_HEADS + head;
+      const ulong r = ulong(start + t) * gdp_heads + head;
       reinterpret_cast<threadgroup float4 *>(stage.q)[i] = query[r * 32 + q_idx];
     }
     // Stage values for our 16 value rows: count * 3 * 16 floats (up to 384 floats).
@@ -218,13 +227,16 @@ kernel void delta_product(device const float4 *query [[buffer(0)]],
       const uint rem = i % (GDP_STEPS * kDeltaRows);
       const uint j = rem / kDeltaRows;
       const uint vl = rem % kDeltaRows;
-      const ulong step = (ulong(start + t) * GDP_HEADS + head) * GDP_STEPS + j;
+      const ulong step = (ulong(start + t) * gdp_heads + head) * GDP_STEPS + j;
       stage.v[i] = value[step * GDP_VALUE + v_base + vl];
     }
     // Precompute decay and beta scalars once per block.
     if (tid < count) {
       const float dt = float(decay[ulong(start + tid) * p.decay_stride + p.decay_offset + head]) + b_head;
-      stage.decay[tid] = exp(a * (max(dt, 0.0f) + (abs(dt) > 10.0f ? exp(-abs(dt)) : log(1.0f + exp(-abs(dt))))));
+      const float log_decay =
+          max(a * (max(dt, 0.0f) + (abs(dt) > 10.0f ? exp(-abs(dt)) : log(1.0f + exp(-abs(dt))))),
+              p.decay_lower_bound);
+      stage.decay[tid] = exp(log_decay);
     }
     if (tid < count * GDP_STEPS) {
       const uint t = tid / GDP_STEPS;
@@ -260,9 +272,9 @@ kernel void delta_product(device const float4 *query [[buffer(0)]],
       res += simd_shuffle_xor(res, 2);
       res += simd_shuffle_xor(res, 4);
       const uint abs_t = start + t;
-      if (!k_lane) out[(ulong(abs_t) * GDP_HEADS + head) * GDP_VALUE + v] = res;
+      if (!k_lane) out[(ulong(abs_t) * gdp_heads + head) * GDP_VALUE + v] = res;
       if (abs_t >= snap_start) {
-        const ulong dst = ulong(abs_t - snap_start) * kStateQuads + state_quad;
+        const ulong dst = ulong(abs_t - snap_start) * state_quads + state_quad;
         state[dst + 0] = m0;
         state[dst + 1] = m1;
         state[dst + 2] = m2;
@@ -282,8 +294,9 @@ kernel void delta_gate(device const float *rows [[buffer(0)]],
                        uint lane [[thread_index_in_simdgroup]],
                        uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float partial[GDP_VALUE / 32];
-  const uint row = tid / GDP_OUTPUT;
-  const uint col = tid % GDP_OUTPUT;
+  const uint output_width = p.heads * GDP_VALUE;
+  const uint row = tid / output_width;
+  const uint col = tid % output_width;
   const float g = float(gate[ulong(row) * p.gate_stride + p.gate_offset + col]);
   const float value = rows[tid] * float(bfloat(g / (1.0f + exp(-g))));
   const float sum = simd_sum(value * value);

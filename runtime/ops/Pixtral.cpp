@@ -13,9 +13,11 @@ namespace splash::ops {
 using metal::CommandGraph;
 using metal::MetalBuffer;
 
-Pixtral::Pixtral(metal::MetalBackend &backend, PixtralWeights weights, uint32_t maximumPatches)
-    : linear_(backend.capabilities()), weights_(std::move(weights)), patches_(std::min(maximumPatches, maxSide * maxSide)) {
-  if (patches_ < 4) throw std::invalid_argument("Pixtral requires a complete 2x2 grid");
+Pixtral::Pixtral(metal::MetalBackend &backend, PixtralWeights weights, uint32_t maximumPatches, uint32_t outputWidth)
+    : linear_(backend.capabilities()), weights_(std::move(weights)),
+      patches_(std::min(maximumPatches, maxSide * maxSide)), output_(outputWidth) {
+  if (patches_ < 4 || !output_ || output_ % 256 || output_ > intermediate)
+    throw std::invalid_argument("Pixtral requires a complete 2x2 grid");
   const auto buffer = [&](uint64_t values) {
     auto b = backend.allocateBuffer(values * 2, metal::BufferStorage::Shared, "Pixtral scratch");
     bytes_ += b.allocatedBytes();
@@ -41,7 +43,7 @@ void Pixtral::encode(CommandGraph &graph, ImageGrid grid, const MetalBuffer &pix
   const VisionGridParams size{grid.height, grid.width};
   const auto &w = weights_;
   requireBytes(pixels, grid.pixelBytes(patch), "Pixtral pixels");
-  requireBytes(embeddings, merged * output * 2, "Pixtral embeddings");
+  requireBytes(embeddings, uint64_t{merged} * output_ * 2, "Pixtral embeddings");
   requireBytes(w.patches, hidden * 588 * 2, "Pixtral convolution");
   auto norm = [&](MetalBuffer input, MetalBuffer scale, MetalBuffer out) {
     requireBytes(scale, hidden * 2, "Pixtral RMS scale");
@@ -79,15 +81,20 @@ void Pixtral::encode(CommandGraph &graph, ImageGrid grid, const MetalBuffer &pix
   norm(residual_, w.mergerNorm, norm_);
   graph.add("pixtral_merge", {norm_, gate_}, size, {rows * hidden / 256, 1, 1});
   project(gate_, w.merge, norm_, hidden * 4, hidden, merged);
-  project(norm_, w.adaptIn, up_, hidden, output, merged, DenseEpilogue::GeluTanh);
-  project(up_, w.adaptOut, embeddings, output, output, merged);
+  project(norm_, w.adaptIn, up_, hidden, output_, merged, DenseEpilogue::GeluTanh);
+  project(up_, w.adaptOut, embeddings, output_, output_, merged);
 }
 
 void Pixtral::inject(CommandGraph &graph, const MetalBuffer &rows, const MetalBuffer &streams,
-                     uint32_t start, uint32_t count) {
-  requireBytes(rows, uint64_t{count} * output * 2, "Pixtral rows");
-  requireBytes(streams, (uint64_t{start} + count) * 3 * output * 4, "Pixtral residuals");
-  graph.add("pixtral_inject", {rows, streams}, start, {count * output / 256, 1, 1});
+                     uint32_t start, uint32_t count, uint32_t outputWidth) {
+  requireBytes(rows, uint64_t{count} * outputWidth * 2, "Pixtral rows");
+  requireBytes(streams, (uint64_t{start} + count) * 3 * outputWidth * 4, "Pixtral residuals");
+  struct InjectParams {
+    uint32_t start;
+    uint32_t width;
+  };
+  graph.add("pixtral_inject", {rows, streams}, InjectParams{start, outputWidth},
+            {uint64_t{count} * outputWidth / 256, 1, 1});
 }
 
 } // namespace splash::ops

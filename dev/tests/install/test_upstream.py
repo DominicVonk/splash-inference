@@ -114,7 +114,7 @@ class UpstreamTest(unittest.TestCase):
         ]
         self.assertEqual(
             [f.name for f in families.FAMILIES if f.draft_repo is None],
-            ["NemoChonk-Nano-95B-A7B"],
+            ["NemoChonk-Nano-95B-A7B", "NemoChonk-Flash-422B-A24B"],
         )
         # The drafts a family named before are no family's now.
         repos += [repo for family in families.FAMILIES for repo in family.former_drafts]
@@ -287,9 +287,10 @@ class UpstreamTest(unittest.TestCase):
                 target = self.root / family.name
                 target.mkdir()
                 config = target / "params.json"
-                config.write_text('{"dim": 3072}')
+                dim = 5632 if "Flash" in family.name else 3072
+                config.write_text(f'{{"dim": {dim}}}')
                 with self.assertRaisesRegex(
-                    models.ModelError, "missing Nano configuration"
+                    models.ModelError, "missing NemoChonk configuration"
                 ):
                     upstream.check_model("mistral", "none", config, headers=target)
                 continue

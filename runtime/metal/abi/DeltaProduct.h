@@ -32,6 +32,8 @@ struct DeltaScanParams {
   uint32_t strength_offset;
   uint32_t decay_stride;
   uint32_t decay_offset;
+  uint32_t heads;
+  float decay_lower_bound;
 };
 
 struct DeltaConvParams {
@@ -43,9 +45,11 @@ struct DeltaConvParams {
   uint32_t read_slot;
   uint32_t input_stride;
   uint32_t input_offset;
+  uint32_t heads;
 };
 
 struct DeltaGateParams {
   uint32_t gate_stride;
   uint32_t gate_offset;
+  uint32_t heads;
 };

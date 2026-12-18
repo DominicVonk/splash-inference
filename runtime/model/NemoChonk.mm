@@ -27,7 +27,45 @@ using metal::MetalBackend;
 using metal::MetalBuffer;
 using ops::TextMatrix;
 
-constexpr std::string_view kLayers = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
+struct NemoChonkConfig final {
+  std::string_view family;
+  std::string_view layers;
+  ops::HybridTextConfig text;
+  float decayLowerBound;
+  uint64_t residentFloorBytes;
+};
+
+constexpr NemoChonkConfig kNanoConfig{
+    .family = NemoChonk::family,
+    .layers = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-",
+    .text = {.dim = WIDE_WIDTH,
+             .denseHidden = 12288,
+             .sparseQueryHeads = SPARSE_QUERY_HEADS,
+             .sparseIndexHeads = SPARSE_INDEX_HEADS,
+             .gdpHeads = GDP_HEADS,
+             .latentWidth = LATENT_WIDTH,
+             .latentHidden = LATENT_HIDDEN,
+             .routerBiasInLogits = false,
+             .mtpShortcutMoe = true},
+    .decayLowerBound = -INFINITY,
+    .residentFloorBytes = 62ULL << 30,
+};
+
+constexpr NemoChonkConfig kFlashConfig{
+    .family = NemoChonk::flashFamily,
+    .layers = "M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEM-M-",
+    .text = {.dim = WIDE_WIDTH_FLASH,
+             .denseHidden = 22528,
+             .sparseQueryHeads = 32,
+             .sparseIndexHeads = 8,
+             .gdpHeads = 40,
+             .latentWidth = LATENT_WIDTH_FLASH,
+             .latentHidden = LATENT_HIDDEN_FLASH,
+             .routerBiasInLogits = true,
+             .mtpShortcutMoe = false},
+    .decayLowerBound = -20.0f,
+    .residentFloorBytes = 252ULL << 30,
+};
 
 struct Delta final {
   TextMatrix input, output;
@@ -66,13 +104,32 @@ struct Weights final {
   ops::PredictionWeights predictor;
 };
 
-void checkParameters(const std::filesystem::path &directory, bool vision) {
+bool isNullOrNil(id value) { return !value || [value isKindOfClass:NSNull.class]; }
+
+bool checkDsaSharing(id value, std::string_view layers) {
+  if (isNullOrNil(value)) return true;
+  if (![value isKindOfClass:NSString.class]) return false;
+  NSArray<NSString *> *parts = [static_cast<NSString *>(value) componentsSeparatedByString:@","];
+  if (parts.count != layers.size()) return false;
+  for (size_t i = 0; i < layers.size(); ++i) {
+    NSString *expected = layers[i] == '*' ? @"full" : @"off";
+    if (![parts[i] isEqual:expected]) return false;
+  }
+  return true;
+}
+
+NemoChonkConfig parseParameters(const std::filesystem::path &directory, bool vision) {
   @autoreleasepool {
     NSData *data = [NSData dataWithContentsOfFile:@((directory / "params.json").c_str())];
     id root = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
-    if (![root isKindOfClass:NSDictionary.class]) throw WeightStoreError("invalid Nano params.json");
+    if (![root isKindOfClass:NSDictionary.class]) throw WeightStoreError("invalid NemoChonk params.json");
+    const NemoChonkConfig *selected = nullptr;
+    if ([root[@"dim"] isEqual:@(kNanoConfig.text.dim)]) selected = &kNanoConfig;
+    else if ([root[@"dim"] isEqual:@(kFlashConfig.text.dim)]) selected = &kFlashConfig;
+    if (!selected) throw WeightStoreError("unsupported NemoChonk checkpoint geometry");
+    const NemoChonkConfig cfg = *selected;
     auto section = [&](NSString *key) -> NSDictionary * {
-      if (![root[key] isKindOfClass:NSDictionary.class]) throw WeightStoreError("missing Nano configuration");
+      if (![root[key] isKindOfClass:NSDictionary.class]) throw WeightStoreError("missing NemoChonk configuration");
       return root[key];
     };
     if (vision) {
@@ -90,30 +147,51 @@ void checkParameters(const std::filesystem::path &directory, bool vision) {
     NSDictionary *index = section(@"dsa"), *delta = section(@"gdp"), *moe = section(@"moe");
     NSDictionary *mtp = section(@"mtp");
     id mtpIndex = mtp[@"dsa"];
+    id mtpShortcut = mtp[@"shortcut_moe"];
+    const bool mtpShortcutOk = cfg.text.mtpShortcutMoe ? [mtpShortcut isEqual:@YES]
+                                                       : (isNullOrNil(mtpShortcut) || [mtpShortcut isEqual:@NO]);
     if (![mtpIndex isKindOfClass:NSDictionary.class] || ![mtp[@"n_layers"] isEqual:@1] ||
         ![mtp[@"depth"] isEqual:@(NemoChonk::predictionDepth)] || ![mtp[@"is_moe"] isEqual:@YES] ||
         ![mtp[@"norm_strategy"] isEqual:@"megatron"] || ![mtp[@"target_activation_layers"] isEqual:@"-1"] ||
-        ![mtp[@"shortcut_moe"] isEqual:@YES] || ![mtp[@"nope"] isEqual:@"nope"] ||
+        !mtpShortcutOk || ![mtp[@"nope"] isEqual:@"nope"] ||
         ![mtpIndex[@"fp8_kv_cache"] isEqual:@NO] || ![mtpIndex[@"fp8_indexer"] isEqual:@YES] ||
         ![mtpIndex[@"topk"] isEqual:@(SPARSE_KEYS)] || ![mtpIndex[@"head_dim"] isEqual:@(SPARSE_INDEX_WIDTH)] ||
-        ![mtpIndex[@"n_heads"] isEqual:@(SPARSE_INDEX_HEADS)] || ![mtpIndex[@"norm_eps"] isEqual:@1e-6])
-      throw WeightStoreError("unsupported Nano predictor configuration");
-    if (![root[@"dim"] isEqual:@(WIDE_WIDTH)] || ![root[@"vocab_size"] isEqual:@(NemoChonk::vocabulary)] ||
-        ![root[@"n_layers"] isEqual:@(kLayers.size())] || ![root[@"hybrid_layer_pattern"] isEqual:@(kLayers.data())] ||
+        ![mtpIndex[@"n_heads"] isEqual:@(cfg.text.sparseIndexHeads)] || ![mtpIndex[@"norm_eps"] isEqual:@1e-6])
+      throw WeightStoreError("unsupported NemoChonk predictor configuration");
+    id decayObj = delta[@"decay"];
+    if (![decayObj isKindOfClass:NSDictionary.class] || ![decayObj[@"activation"] isEqual:@"softplus"])
+      throw WeightStoreError("unsupported NemoChonk decay configuration");
+    id lowerBound = decayObj[@"lower_bound"];
+    const bool decayBoundOk = std::isfinite(cfg.decayLowerBound)
+                                  ? ([lowerBound isKindOfClass:NSNumber.class] &&
+                                     static_cast<NSNumber *>(lowerBound).floatValue == cfg.decayLowerBound)
+                                  : isNullOrNil(lowerBound);
+    id routerBiasSpace = moe[@"router_bias_space"];
+    const bool routerBiasOk = cfg.text.routerBiasInLogits
+                                  ? [routerBiasSpace isEqual:@"logit"]
+                                  : (isNullOrNil(routerBiasSpace) || [routerBiasSpace isEqual:@"score"]);
+    if (![root[@"dim"] isEqual:@(cfg.text.dim)] || ![root[@"hidden_dim"] isEqual:@(cfg.text.denseHidden)] ||
+        ![root[@"vocab_size"] isEqual:@(NemoChonk::vocabulary)] ||
+        ![root[@"n_layers"] isEqual:@(cfg.layers.size())] || ![root[@"hybrid_layer_pattern"] isEqual:@(cfg.layers.data())] ||
         ![root[@"max_position_embeddings"] isEqual:@(NemoChonk::maximumContext)] ||
-        ![root[@"head_dim"] isEqual:@(SPARSE_MQA_WIDTH)] || ![root[@"n_heads"] isEqual:@(SPARSE_QUERY_HEADS)] ||
+        ![root[@"head_dim"] isEqual:@(SPARSE_MQA_WIDTH)] || ![root[@"n_heads"] isEqual:@(cfg.text.sparseQueryHeads)] ||
         ![root[@"n_kv_heads"] isEqual:@1] || ![root[@"nope"] isEqual:@"nope"] ||
         ![root[@"norm_eps"] isEqual:@1e-5] || ![root[@"squared_relu_tanh_clamp_scale"] isEqual:@16] ||
-        ![index[@"topk"] isEqual:@(SPARSE_KEYS)] || ![index[@"n_heads"] isEqual:@(SPARSE_INDEX_HEADS)] ||
+        ![index[@"topk"] isEqual:@(SPARSE_KEYS)] || ![index[@"n_heads"] isEqual:@(cfg.text.sparseIndexHeads)] ||
         ![index[@"head_dim"] isEqual:@(SPARSE_INDEX_WIDTH)] || ![index[@"norm_eps"] isEqual:@1e-6] ||
         ![index[@"fp8_indexer"] isEqual:@YES] || ![index[@"fp8_kv_cache"] isEqual:@YES] ||
+        !checkDsaSharing(index[@"sharing"], cfg.layers) ||
         ![delta[@"num_householder"] isEqual:@(GDP_STEPS)] || ![delta[@"conv_kernel_size"] isEqual:@(GDP_TAPS)] ||
-        ![delta[@"n_qk_heads"] isEqual:@(GDP_HEADS)] || ![delta[@"n_v_heads"] isEqual:@(GDP_HEADS)] ||
-        ![delta[@"qk_head_dim"] isEqual:@(GDP_KEY)] || ![delta[@"v_head_dim"] isEqual:@(GDP_VALUE)] ||
+        ![delta[@"n_qk_heads"] isEqual:@(cfg.text.gdpHeads)] || ![delta[@"n_v_heads"] isEqual:@(cfg.text.gdpHeads)] ||
+        ![delta[@"qk_head_dim"] isEqual:@(GDP_KEY)] || ![delta[@"v_head_dim"] isEqual:@(GDP_VALUE)] || !decayBoundOk ||
         ![moe[@"num_experts"] isEqual:@(LATENT_EXPERTS)] || ![moe[@"num_experts_per_tok"] isEqual:@(LATENT_ROUTES)] ||
-        ![moe[@"expert_latent_dim"] isEqual:@(LATENT_WIDTH)] || ![moe[@"expert_hidden_dim"] isEqual:@(LATENT_HIDDEN)] ||
-        ![moe[@"routed_scale"] isEqual:@3.16] || ![moe[@"shortcut_moe_pos1"] isEqual:@YES])
-      throw WeightStoreError("unsupported Nano checkpoint geometry");
+        ![moe[@"expert_latent_dim"] isEqual:@(cfg.text.latentWidth)] ||
+        ![moe[@"expert_hidden_dim"] isEqual:@(cfg.text.latentHidden)] ||
+        ![moe[@"routed_scale"] isEqual:@3.16] || ![moe[@"shortcut_moe_pos1"] isEqual:@YES] ||
+        ![moe[@"expert_latent_rms_norm"] isEqual:@YES] || ![moe[@"renorm_strategy"] isEqual:@"NORMALIZED_SIGMOID"] ||
+        !routerBiasOk)
+      throw WeightStoreError("unsupported NemoChonk checkpoint geometry");
+    return cfg;
   }
 }
 
@@ -125,28 +203,30 @@ MetalBuffer shared(MetalBackend &backend, uint64_t bytes, std::string_view label
 // allocates Metal buffers and reads payloads.
 class Loader final {
 public:
-  Loader(const SafetensorsCheckpoint &source, WeightImages *storage, MetalBackend *backend = nullptr)
-      : source_(source), storage_(storage), backend_(backend) {}
+  Loader(const SafetensorsCheckpoint &source, const NemoChonkConfig &config, WeightImages *storage,
+         MetalBackend *backend = nullptr)
+      : source_(source), config_(config), storage_(storage), backend_(backend) {}
 
   Layer loadLayer(size_t i) const {
     const std::string p = "layers." + std::to_string(i) + ".";
+    const auto &t = config_.text;
     Layer layer;
-    if (kLayers[i] != '-') {
+    if (config_.layers[i] != '-') {
       auto &m = layer.mixer.emplace();
       m.reader = reader(p + "attention_connection.reader.", p + "attention_norm.");
       m.writer = writer(p + "attention_connection.writer.");
-      if (kLayers[i] == 'M') m.attention = delta(p + "attention.");
+      if (config_.layers[i] == 'M') m.attention = delta(p + "attention.");
       else m.attention = sparse(p + "attention.");
     }
-    const bool routed = i + 1 < kLayers.size() && kLayers[i + 1] == 'E';
-    if (kLayers[i] == '-' || routed) {
+    const bool routed = i + 1 < config_.layers.size() && config_.layers[i + 1] == 'E';
+    if (config_.layers[i] == '-' || routed) {
       auto &ffn = layer.ffn.emplace();
       ffn.reader = reader(p + "ffn_connection.reader.", p + "ffn_norm.");
       ffn.writer = writer(p + "ffn_connection.writer.");
       const auto f = p + (routed ? "shared_experts." : "ffn.ffn.");
-      const uint32_t hidden = routed ? LATENT_HIDDEN : 12288;
-      ffn.up = matrix(f + "w1", hidden, WIDE_WIDTH);
-      ffn.down = matrix(f + "w2", WIDE_WIDTH, hidden);
+      const uint32_t hidden = routed ? t.latentHidden : t.denseHidden;
+      ffn.up = matrix(f + "w1", hidden, t.dim);
+      ffn.down = matrix(f + "w2", t.dim, hidden);
       if (routed)
         ffn.shortcut = Shortcut{reader(p + "shortcut_moe_reader.", p + "shortcut_moe_pre_norm."), latent(p)};
     }
@@ -156,6 +236,7 @@ public:
   ops::PixtralWeights vision() const {
     ops::PixtralWeights result;
     constexpr uint32_t width = ops::Pixtral::hidden, ff = ops::Pixtral::intermediate;
+    const uint32_t dim = config_.text.dim;
     result.patches = tensor("vision_encoder.patch_conv.weight", {width, 3, 14, 14});
     result.inputNorm = tensor("vision_encoder.ln_pre.weight", {width});
     for (size_t i = 0; i < result.blocks.size(); ++i) {
@@ -170,35 +251,38 @@ public:
     }
     result.mergerNorm = tensor("pre_mm_projector_norm.weight", {width});
     result.merge = tensor("patch_merger.merging_layer.weight", {width, width * 4});
-    result.adaptIn = tensor("vision_language_adapter.w_in.weight", {WIDE_WIDTH, width});
-    result.adaptOut = tensor("vision_language_adapter.w_out.weight", {WIDE_WIDTH, WIDE_WIDTH});
+    result.adaptIn = tensor("vision_language_adapter.w_in.weight", {dim, width});
+    result.adaptOut = tensor("vision_language_adapter.w_out.weight", {dim, dim});
     source_.checkUnchanged();
     return result;
   }
 
   Weights load() const {
+    const auto &t = config_.text;
     Weights result;
-    result.embedding = tensor("tok_embeddings.weight", {NemoChonk::vocabulary, WIDE_WIDTH});
-    for (size_t i = 0; i < kLayers.size(); ++i) {
-      if (kLayers[i] == 'E') continue;
+    result.embedding = tensor("tok_embeddings.weight", {NemoChonk::vocabulary, t.dim});
+    for (size_t i = 0; i < config_.layers.size(); ++i) {
+      if (config_.layers[i] == 'E') continue;
       result.layers.push_back(loadLayer(i));
     }
     result.readout = reader("wide_residual_readout.", "norm.");
-    result.output = matrix("output", NemoChonk::vocabulary, WIDE_WIDTH);
-    result.draftOutput = draftHead("output", NemoChonk::vocabulary, WIDE_WIDTH);
+    result.output = matrix("output", NemoChonk::vocabulary, t.dim);
+    result.draftOutput = draftHead("output", NemoChonk::vocabulary, t.dim);
     const std::string p = "mtp_layers.0.";
-    auto norm = [&](const std::string &name) { return tensor(name + ".weight", {WIDE_WIDTH}); };
-    result.predictor = {norm("mtp_norm_e"), norm("mtp_norm_h"), matrix("mtp_linear", WIDE_WIDTH, 2 * WIDE_WIDTH),
-                        norm(p + "attention_norm"), norm(p + "shortcut_moe_pre_norm"), norm(p + "ffn_norm"),
+    auto norm = [&](const std::string &name) { return tensor(name + ".weight", {t.dim}); };
+    MetalBuffer shortcutNorm = t.mtpShortcutMoe ? norm(p + "shortcut_moe_pre_norm") : MetalBuffer{};
+    result.predictor = {norm("mtp_norm_e"), norm("mtp_norm_h"), matrix("mtp_linear", t.dim, 2 * t.dim),
+                        norm(p + "attention_norm"), std::move(shortcutNorm), norm(p + "ffn_norm"),
                         norm("mtp_norm"), sparse(p + "attention."),
-                        matrix(p + "shared_experts.w1", LATENT_HIDDEN, WIDE_WIDTH),
-                        matrix(p + "shared_experts.w2", WIDE_WIDTH, LATENT_HIDDEN), latent(p)};
+                        matrix(p + "shared_experts.w1", t.latentHidden, t.dim),
+                        matrix(p + "shared_experts.w2", t.dim, t.latentHidden), latent(p)};
     source_.checkUnchanged();
     return result;
   }
 
 private:
   const SafetensorsCheckpoint &source_;
+  const NemoChonkConfig &config_;
   WeightImages *storage_;
   MetalBackend *backend_;
 
@@ -279,7 +363,7 @@ private:
   }
 
   ops::WideReader reader(const std::string &p, const std::string &norm) const {
-    return {tensor(p + "read_logit", {3}), tensor(norm + "weight", {WIDE_WIDTH})};
+    return {tensor(p + "read_logit", {3}), tensor(norm + "weight", {config_.text.dim})};
   }
 
   ops::WideWriter writer(const std::string &p) const {
@@ -288,18 +372,23 @@ private:
 
   Delta delta(const std::string &p) const {
     Delta result;
+    const uint32_t dim = config_.text.dim;
+    const uint32_t heads = config_.text.gdpHeads;
+    const auto widths = ops::DeltaProduct::widthsFor(heads);
+    const uint32_t output = ops::DeltaProduct::outputWidth(heads);
+    const uint32_t packed = ops::DeltaProduct::packedWidth(heads);
     std::array<const SourceTensor *, 6> parts{};
     for (uint32_t j = 0; j < 3; ++j) {
-      const auto width = ops::DeltaProduct::widths[j];
+      const auto width = widths[j];
       const char key = "qkv"[j];
-      parts[j] = &require(p + "w" + key + ".weight", {width, WIDE_WIDTH}, "BF16");
+      parts[j] = &require(p + "w" + key + ".weight", {width, dim}, "BF16");
       result.weights.convolution[j] = tensor(p + key + "_conv1d.weight", {width, GDP_TAPS});
     }
-    parts[3] = &require(p + "wo_gate.weight", {GDP_OUTPUT, WIDE_WIDTH}, "BF16");
-    parts[4] = &require(p + "w_beta.weight", {GDP_HEADS * GDP_STEPS, WIDE_WIDTH}, "BF16");
-    parts[5] = &require(p + "w_decay.weight", {GDP_HEADS, WIDE_WIDTH}, "BF16");
+    parts[3] = &require(p + "wo_gate.weight", {output, dim}, "BF16");
+    parts[4] = &require(p + "w_beta.weight", {heads * GDP_STEPS, dim}, "BF16");
+    parts[5] = &require(p + "w_decay.weight", {heads, dim}, "BF16");
     if (storage_) {
-      const uint64_t packedBytes = uint64_t{GDP_PACKED_WIDTH} * WIDE_WIDTH * 2;
+      const uint64_t packedBytes = uint64_t{packed} * dim * 2;
       result.input = {
           storage_->loadBuffer(p + "in_proj.weight", packedBytes,
                                [parts, &source = source_](std::span<uint8_t> data, const MetalBuffer &) {
@@ -311,25 +400,26 @@ private:
                                  std::memset(data.data() + off, 0, data.size() - off);
                                  source.checkUnchanged();
                                }),
-          GDP_PACKED_WIDTH, WIDE_WIDTH};
+          packed, dim};
     } else {
-      result.input = {{}, GDP_PACKED_WIDTH, WIDE_WIDTH};
+      result.input = {{}, packed, dim};
     }
-    result.weights.logA = tensor(p + "decay.A_log", {GDP_HEADS});
-    result.weights.bias = tensor(p + "decay.dt_bias", {GDP_HEADS});
-    result.weights.norm = tensor(p + "o_norm.weight", {GDP_OUTPUT});
-    result.output = matrix(p + "wo", WIDE_WIDTH, GDP_OUTPUT);
+    result.weights.logA = tensor(p + "decay.A_log", {heads});
+    result.weights.bias = tensor(p + "decay.dt_bias", {heads});
+    result.weights.norm = tensor(p + "o_norm.weight", {output});
+    result.output = matrix(p + "wo", dim, output);
     return result;
   }
 
   ops::SparseWeights sparse(const std::string &p) const {
     const auto ix = p + "indexer.";
-    constexpr uint32_t query = SPARSE_QUERY_HEADS * SPARSE_MQA_WIDTH;
-    return {matrix(p + "wq", query, WIDE_WIDTH), matrix(p + "wk", SPARSE_MQA_WIDTH, WIDE_WIDTH),
-            matrix(p + "wv", SPARSE_MQA_WIDTH, WIDE_WIDTH), matrix(p + "wo", WIDE_WIDTH, query),
-            matrix(ix + "wq_b", SPARSE_INDEX_HEADS * SPARSE_INDEX_WIDTH, WIDE_WIDTH),
-            matrix(ix + "wk", SPARSE_INDEX_WIDTH, WIDE_WIDTH), matrix(ix + "weights_proj", SPARSE_INDEX_HEADS, WIDE_WIDTH),
-            tensor(ix + "q_input_norm.weight", {WIDE_WIDTH}), tensor(ix + "q_input_norm.bias", {WIDE_WIDTH}),
+    const auto &t = config_.text;
+    const uint32_t query = t.sparseQueryHeads * SPARSE_MQA_WIDTH;
+    return {matrix(p + "wq", query, t.dim), matrix(p + "wk", SPARSE_MQA_WIDTH, t.dim),
+            matrix(p + "wv", SPARSE_MQA_WIDTH, t.dim), matrix(p + "wo", t.dim, query),
+            matrix(ix + "wq_b", t.sparseIndexHeads * SPARSE_INDEX_WIDTH, t.dim),
+            matrix(ix + "wk", SPARSE_INDEX_WIDTH, t.dim), matrix(ix + "weights_proj", t.sparseIndexHeads, t.dim),
+            tensor(ix + "q_input_norm.weight", {t.dim}), tensor(ix + "q_input_norm.bias", {t.dim}),
             tensor(ix + "k_norm.weight", {SPARSE_INDEX_WIDTH}), tensor(ix + "k_norm.bias", {SPARSE_INDEX_WIDTH})};
   }
 
@@ -355,27 +445,36 @@ private:
   }
 
   ops::LatentWeights latent(const std::string &p) const {
-    return {matrix(p + "gate", LATENT_EXPERTS, WIDE_WIDTH), matrix(p + "routed_expert_down_proj", LATENT_WIDTH, WIDE_WIDTH),
-             matrix(p + "routed_expert_up_proj", WIDE_WIDTH, LATENT_WIDTH), tensor(p + "router_biases", {LATENT_EXPERTS}, "F32"),
-             tensor(p + "routed_expert_norm.weight", {LATENT_WIDTH}),
-             experts(p, "w1", LATENT_HIDDEN, LATENT_WIDTH), experts(p, "w2", LATENT_WIDTH, LATENT_HIDDEN)};
+    const auto &t = config_.text;
+    return {matrix(p + "gate", LATENT_EXPERTS, t.dim), matrix(p + "routed_expert_down_proj", t.latentWidth, t.dim),
+            matrix(p + "routed_expert_up_proj", t.dim, t.latentWidth), tensor(p + "router_biases", {LATENT_EXPERTS}, "F32"),
+            tensor(p + "routed_expert_norm.weight", {t.latentWidth}),
+            experts(p, "w1", t.latentHidden, t.latentWidth), experts(p, "w2", t.latentWidth, t.latentHidden)};
   }
 };
 
 } // namespace
 
-void NemoChonk::inspect(const std::filesystem::path &directory, bool vision) {
-  checkParameters(directory, vision);
+std::string_view NemoChonk::inspect(const std::filesystem::path &directory, bool vision) {
+  const auto config = parseParameters(directory, vision);
   const SafetensorsCheckpoint source(directory, SourceContents::Headers);
-  Loader(source, nullptr).load();
-  if (vision) Loader(source, nullptr).vision();
+  Loader(source, config, nullptr).load();
+  if (vision) Loader(source, config, nullptr).vision();
+  return config.family;
+}
+
+uint64_t NemoChonk::requiredBytes(const std::filesystem::path &directory, uint32_t context) {
+  const auto config = parseParameters(directory, false);
+  const uint32_t sparseLayers = static_cast<uint32_t>(std::ranges::count(config.layers, '*'));
+  return config.residentFloorBytes + pageCount(context) * pageBytes(sparseLayers);
 }
 
 struct NemoChonk::Impl final {
   MetalBackend &backend;
+  NemoChonkConfig config;
   SafetensorsCheckpoint source;
   WeightImages storage;
-  uint32_t context, capacity, used = 0;
+  uint32_t context, capacity, rowBytes, used = 0;
   Weights weights;
   ops::HybridText text;
   MetalBuffer ids, greedyIds, logits, draftLogitsBuf, readout;
@@ -388,32 +487,33 @@ struct NemoChonk::Impl final {
   bool predict = false;
   uint32_t tail = 0, logitRow = 0, pending = 0;
   static constexpr uint32_t verifyRows = 1 + predictionDepth;
-  static constexpr uint32_t rowBytes = WIDE_WIDTH * 2;
   std::vector<ops::DeltaProductState> states;
   std::vector<ops::SparseHistory> history;
 
   Impl(MetalBackend &device, const std::filesystem::path &directory, uint32_t window, uint32_t rows, uint32_t imagePatches)
-      : backend(device), source(directory), storage(device, {}), context(window), capacity(rows),
-        text(backend, rows, window) {
-    checkParameters(directory, imagePatches != 0);
-    Loader(source, nullptr).load();
+      : backend(device), config(parseParameters(directory, imagePatches != 0)), source(directory), storage(device, {}),
+        context(window), capacity(rows), rowBytes(config.text.dim * 2), text(backend, rows, window, config.text) {
+    Loader(source, config, nullptr).load();
     if (imagePatches) {
-      Loader(source, nullptr).vision();
-      encoder = std::make_unique<ops::Pixtral>(backend, Loader(source, &storage).vision(), imagePatches);
+      Loader(source, config, nullptr).vision();
+      encoder = std::make_unique<ops::Pixtral>(backend, Loader(source, config, &storage).vision(), imagePatches,
+                                               config.text.dim);
     }
-    weights = Loader(source, &storage, &backend).load();
+    weights = Loader(source, config, &storage, &backend).load();
     ids = shared(backend, rows * 4, "token IDs");
     greedyIds = shared(backend, verifyRows * 4, "greedy verify IDs");
     logits = shared(backend, verifyRows * vocabulary * 4, "output logits");
     draftLogitsBuf = shared(backend, predictionDepth * vocabulary * 4, "draft logits");
     readout = shared(backend, (rows + 1) * rowBytes, "target readouts");
+    const auto gdpWidths = ops::DeltaProduct::widthsFor(config.text.gdpHeads);
+    const uint64_t gdpStateBytes = ops::DeltaProduct::stateBytesFor(config.text.gdpHeads);
     for (const auto &layer : weights.layers) {
       if (!layer.mixer) continue;
       if (std::holds_alternative<Delta>(layer.mixer->attention)) {
         auto &s = states.emplace_back();
         for (uint32_t j = 0; j < 3; ++j)
-          s.history[j] = shared(backend, verifyRows * (GDP_TAPS - 1) * ops::DeltaProduct::widths[j] * 2, "delta carry");
-        s.memory = shared(backend, verifyRows * ops::DeltaProduct::stateBytes, "delta memory");
+          s.history[j] = shared(backend, verifyRows * (GDP_TAPS - 1) * gdpWidths[j] * 2, "delta carry");
+        s.memory = shared(backend, verifyRows * gdpStateBytes, "delta memory");
       }
     }
     const uint64_t positions = uint64_t{pageCount(context)} * kv::kPageTokens;
@@ -422,7 +522,7 @@ struct NemoChonk::Impl final {
     auto cache = [&](const char *name, uint64_t size) {
       return storage.loadBuffer(name, size, [](std::span<uint8_t>, const MetalBuffer &) {});
     };
-    const size_t targetSparse = static_cast<size_t>(std::ranges::count(kLayers, '*'));
+    const size_t targetSparse = static_cast<size_t>(std::ranges::count(config.layers, '*'));
     for (size_t i = 0; i < targetSparse; ++i)
       history.push_back({cache("sparse keys", positions * SPARSE_MQA_WIDTH),
                          cache("sparse key scales", positions * (SPARSE_MQA_WIDTH / 128u)),
@@ -449,7 +549,7 @@ struct NemoChonk::Impl final {
   void recurrent(CommandGraph &graph, const Delta &d, ops::DeltaProductState &state, uint32_t rows) {
     const auto &b = text.delta;
     text.project(graph, d.input, text.input, b.packed, rows);
-    ops::DeltaProduct::add(graph, d.weights, state, b, rows, pending != 0);
+    ops::DeltaProduct::add(graph, d.weights, state, b, rows, pending != 0, config.text.gdpHeads, config.decayLowerBound);
     text.project(graph, d.output, b.output, text.update, rows);
   }
 
@@ -480,7 +580,7 @@ struct NemoChonk::Impl final {
       const auto end = std::min(used + rows, image.offset + image.count);
       if (begin >= end) continue;
       auto part = backend.view(image.embeddings, (begin - image.offset) * rowBytes, (end - begin) * rowBytes);
-      ops::Pixtral::inject(graph, part, text.streams, begin - used, end - begin);
+      ops::Pixtral::inject(graph, part, text.streams, begin - used, end - begin, config.text.dim);
     }
     size_t stateIndex = 0, historyIndex = 0;
     for (const auto &layer : weights.layers) {
@@ -559,7 +659,7 @@ void NemoChonk::prepareImages(const ModelRequest &request) {
     const auto input = shared(backend, bytes, "Pixtral image");
     std::memcpy(input.contents(), pixels.data(), bytes);
     pixels = pixels.subspan(bytes);
-    const auto output = shared(backend, image.tokens * Impl::rowBytes, "image embeddings");
+    const auto output = shared(backend, image.tokens * model.rowBytes, "image embeddings");
     CommandGraph graph;
     model.encoder->encode(graph, image.grid(), input, output);
     static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
@@ -571,7 +671,7 @@ void NemoChonk::prepareImages(const ModelRequest &request) {
       if (!std::ranges::all_of(row, [](uint32_t id) { return id == 10; }) ||
           request.prompt[start + width] != (y + 1 == height ? 13u : 12u))
         throw std::invalid_argument("invalid Pixtral image markers");
-      model.images.push_back({start, width, backend.view(output, y * width * Impl::rowBytes, width * Impl::rowBytes)});
+      model.images.push_back({start, width, backend.view(output, y * width * model.rowBytes, width * model.rowBytes)});
     }
   }
 }
@@ -635,18 +735,22 @@ std::span<const float> NemoChonk::draftLogits(uint32_t index) const {
 void NemoChonk::commit(uint32_t acceptedProposals) {
   if (!impl_->pending || acceptedProposals > impl_->pending)
     throw std::invalid_argument("invalid verified prefix");
-  for (auto &state : impl_->states) ops::DeltaProduct::commit(state, acceptedProposals + 1);
+  for (auto &state : impl_->states)
+    ops::DeltaProduct::commit(state, acceptedProposals + 1, impl_->config.text.gdpHeads);
   impl_->used -= impl_->pending - acceptedProposals;
   impl_->tail = acceptedProposals + 1;
   impl_->logitRow = acceptedProposals;
   impl_->pending = 0;
 }
 
-uint64_t NemoChonk::pageBytes() {
-  const uint64_t targetLayers = static_cast<uint64_t>(std::ranges::count(kLayers, '*'));
+uint64_t NemoChonk::pageBytes() const noexcept {
+  return pageBytes(static_cast<uint32_t>(std::ranges::count(impl_->config.layers, '*')));
+}
+
+uint64_t NemoChonk::pageBytes(uint32_t targetSparseLayers) {
   const uint64_t targetPerToken = 2 * (SPARSE_MQA_WIDTH + SPARSE_MQA_WIDTH / 128u) + SPARSE_INDEX_WIDTH + 1u;
   const uint64_t predictorPerToken = 2 * SPARSE_MQA_WIDTH * 2 + SPARSE_INDEX_WIDTH + 1u;
-  return kv::kPageTokens * (targetLayers * targetPerToken + predictorPerToken);
+  return kv::kPageTokens * (uint64_t{targetSparseLayers} * targetPerToken + predictorPerToken);
 }
 
 void NemoChonk::copyPage(uint32_t from, uint32_t to) {

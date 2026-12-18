@@ -385,9 +385,10 @@ kernel void prediction_argmax_pairs(device const float *values [[buffer(0)]], de
 }
 
 kernel void wide_embed(device const uint *tokens [[buffer(0)]], device const bfloat *table [[buffer(1)]],
-                       device float *streams [[buffer(2)]], uint2 tid [[thread_position_in_grid]]) {
-  const float value = float(table[tokens[tid.y] * WIDE_WIDTH + tid.x]);
-  for (uint j = 0; j < 3; ++j) streams[(tid.y * 3 + j) * WIDE_WIDTH + tid.x] = value;
+                       device float *streams [[buffer(2)]], constant uint &width [[buffer(3)]],
+                       uint2 tid [[thread_position_in_grid]]) {
+  const float value = float(table[ulong(tokens[tid.y]) * width + tid.x]);
+  for (uint j = 0; j < 3; ++j) streams[(ulong(tid.y) * 3u + j) * width + tid.x] = value;
 }
 
 inline float text_reduce(float sum, threadgroup float *partial, uint lane, uint sg) {
@@ -401,50 +402,55 @@ inline float text_reduce(float sum, threadgroup float *partial, uint lane, uint 
 
 kernel void wide_read_norm(device const float *streams [[buffer(0)]], device const bfloat *read [[buffer(1)]],
                            device const bfloat *norm [[buffer(2)]], device bfloat *x [[buffer(3)]],
-                           uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                           uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+                           constant uint &width [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                           uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float partial[8];
   const float r0 = text_sigmoid(float(read[0]));
   const float r1 = text_sigmoid(float(read[1]));
   const float r2 = text_sigmoid(float(read[2]));
-  constexpr uint kQuads = WIDE_WIDTH / 4u; // 768
-  device const float4 *s0 = reinterpret_cast<device const float4 *>(streams + ulong(row * 3u + 0u) * WIDE_WIDTH);
-  device const float4 *s1 = reinterpret_cast<device const float4 *>(streams + ulong(row * 3u + 1u) * WIDE_WIDTH);
-  device const float4 *s2 = reinterpret_cast<device const float4 *>(streams + ulong(row * 3u + 2u) * WIDE_WIDTH);
+  const uint quads = width / 4u;
+  device const float4 *s0 = reinterpret_cast<device const float4 *>(streams + ulong(row * 3u + 0u) * width);
+  device const float4 *s1 = reinterpret_cast<device const float4 *>(streams + ulong(row * 3u + 1u) * width);
+  device const float4 *s2 = reinterpret_cast<device const float4 *>(streams + ulong(row * 3u + 2u) * width);
   device const bfloat4 *n4 = reinterpret_cast<device const bfloat4 *>(norm);
-  device bfloat4 *x4 = reinterpret_cast<device bfloat4 *>(x + ulong(row) * WIDE_WIDTH);
-  float4 values[kQuads / 256u];
+  device bfloat4 *x4 = reinterpret_cast<device bfloat4 *>(x + ulong(row) * width);
+  float4 values[6];
   float square = 0.0f;
 #pragma unroll
-  for (uint i = 0; i < kQuads / 256u; ++i) {
+  for (uint i = 0; i < 6u; ++i) {
     const uint q = i * 256u + tid;
-    const float4 v = float4(bfloat4(r0 * s0[q] + r1 * s1[q] + r2 * s2[q]));
-    values[i] = v;
-    square += dot(v, v);
+    if (q < quads) {
+      const float4 v = float4(bfloat4(r0 * s0[q] + r1 * s1[q] + r2 * s2[q]));
+      values[i] = v;
+      square += dot(v, v);
+    }
   }
-  const float scale = rsqrt(text_reduce(square, partial, lane, sg) / WIDE_WIDTH + 1e-5f);
+  const float scale = rsqrt(text_reduce(square, partial, lane, sg) / float(width) + 1e-5f);
 #pragma unroll
-  for (uint i = 0; i < kQuads / 256u; ++i) {
+  for (uint i = 0; i < 6u; ++i) {
     const uint q = i * 256u + tid;
-    x4[q] = bfloat4(values[i] * scale * float4(n4[q]));
+    if (q < quads) x4[q] = bfloat4(values[i] * scale * float4(n4[q]));
   }
 }
 
 kernel void wide_write(device float *streams [[buffer(0)]], device const bfloat *update [[buffer(1)]],
                        device const bfloat *write [[buffer(2)]], device const bfloat *retain [[buffer(3)]],
-                       uint2 tid [[thread_position_in_grid]]) {
+                       constant uint &width [[buffer(4)]], uint2 tid [[thread_position_in_grid]]) {
   const uint q = tid.x;
+  const uint quads = width / 4u;
+  if (q >= quads) return;
   const uint row = tid.y;
-  const float4 y = float4(reinterpret_cast<device const bfloat4 *>(update + ulong(row) * WIDE_WIDTH)[q]);
+  const float4 y = float4(reinterpret_cast<device const bfloat4 *>(update + ulong(row) * width)[q]);
   const float w0 = 2.0f * text_sigmoid(float(write[0]));
   const float w1 = 2.0f * text_sigmoid(float(write[1]));
   const float w2 = 2.0f * text_sigmoid(float(write[2]));
   const float k0 = 1.0f - 0.1f * text_sigmoid(-float(retain[0]));
   const float k1 = 1.0f - 0.1f * text_sigmoid(-float(retain[1]));
   const float k2 = 1.0f - 0.1f * text_sigmoid(-float(retain[2]));
-  device float4 *s0 = reinterpret_cast<device float4 *>(streams + ulong(row * 3u + 0u) * WIDE_WIDTH);
-  device float4 *s1 = reinterpret_cast<device float4 *>(streams + ulong(row * 3u + 1u) * WIDE_WIDTH);
-  device float4 *s2 = reinterpret_cast<device float4 *>(streams + ulong(row * 3u + 2u) * WIDE_WIDTH);
+  device float4 *s0 = reinterpret_cast<device float4 *>(streams + ulong(row * 3u + 0u) * width);
+  device float4 *s1 = reinterpret_cast<device float4 *>(streams + ulong(row * 3u + 1u) * width);
+  device float4 *s2 = reinterpret_cast<device float4 *>(streams + ulong(row * 3u + 2u) * width);
   s0[q] = fma(s0[q], float4(k0), y * w0);
   s1[q] = fma(s1[q], float4(k1), y * w1);
   s2[q] = fma(s2[q], float4(k2), y * w2);
@@ -464,14 +470,17 @@ kernel void shared_routed_sum(device bfloat *shared [[buffer(0)]], device const 
   shared[i] = bfloat(float(shared[i]) + float(routed[i]));
 }
 
-// Bias chooses the routes. The normalized mixture uses the unbiased scores.
+// Bias chooses the routes (score space for Nano, logit space for Flash).
+// The normalized mixture always uses the unbiased sigmoid scores.
 kernel void latent_routes(device const float *logits [[buffer(0)]], device const float *bias [[buffer(1)]],
                           device uint *experts [[buffer(2)]], device float *weights [[buffer(3)]],
-                          uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+                          constant uint &bias_in_logits [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
+                          uint lane [[thread_index_in_simdgroup]]) {
   float scores[LATENT_EXPERTS / 32];
   for (uint i = 0; i < LATENT_EXPERTS / 32; ++i) {
     const uint e = i * 32 + lane;
-    scores[i] = text_sigmoid(logits[row * LATENT_EXPERTS + e]) + bias[e];
+    const float logit = logits[row * LATENT_EXPERTS + e];
+    scores[i] = (bias_in_logits ? logit : text_sigmoid(logit)) + bias[e];
   }
   float sum = 0;
   uint route[LATENT_ROUTES];
@@ -510,11 +519,11 @@ inline bfloat4 decode_mxfp4_4(uint bits, float scale) {
 
 // Dual-column MXFP4 GEMV for single-row decode: each simdgroup evaluates 2 output
 // columns simultaneously, reusing x in registers with branchless signed E2M1 LUT (~500 GB/s).
-template<bool Up>
+template<bool Up, uint LatentW, uint LatentH>
 inline void latent_project(device const bfloat *x, device const uchar *packed, device const uchar *scales,
                            device const uint *route, device bfloat *out, uint2 group, uint lane, uint sg) {
-  constexpr uint inputs = Up ? LATENT_WIDTH : LATENT_HIDDEN;
-  constexpr uint outputs = Up ? LATENT_HIDDEN : LATENT_WIDTH;
+  constexpr uint inputs = Up ? LatentW : LatentH;
+  constexpr uint outputs = Up ? LatentH : LatentW;
   constexpr uint chunks = inputs / 8u;
   const uint col0 = (group.x * 8u + sg) * 2u;
   const ulong row0 = ulong(route[group.y]) * outputs + col0;
@@ -551,24 +560,26 @@ inline void latent_project(device const bfloat *x, device const uchar *packed, d
   }
 }
 
-#define LATENT_PROJECT(name, up) \
+#define LATENT_PROJECT(name, up, W, H) \
 kernel void name(device const bfloat *x [[buffer(0)]], device const uchar *weight [[buffer(1)]], \
                  device const uchar *scale [[buffer(2)]], device const uint *route [[buffer(3)]], \
                  device bfloat *y [[buffer(4)]], uint2 g [[threadgroup_position_in_grid]], \
                  uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { \
-  latent_project<up>(x, weight, scale, route, y, g, lane, sg); }
-LATENT_PROJECT(latent_expand, true)
-LATENT_PROJECT(latent_contract, false)
+  latent_project<up, W, H>(x, weight, scale, route, y, g, lane, sg); }
+LATENT_PROJECT(latent_expand, true, LATENT_WIDTH, LATENT_HIDDEN)
+LATENT_PROJECT(latent_contract, false, LATENT_WIDTH, LATENT_HIDDEN)
+LATENT_PROJECT(latent_expand_flash, true, LATENT_WIDTH_FLASH, LATENT_HIDDEN_FLASH)
+LATENT_PROJECT(latent_contract_flash, false, LATENT_WIDTH_FLASH, LATENT_HIDDEN_FLASH)
 
 // Deduplicated dual-column MXFP4 GEMV for multi-row decode (2..127 rows, e.g. MTP verify):
 // loads each unique expert's weights once across up to 4 matching routes using scalar
 // accumulators (zero stack spill, zero threadgroup memory).
-template<bool Up, uint Live>
+template<bool Up, uint Live, uint LatentW, uint LatentH>
 inline void latent_dedup_impl(device const bfloat *x, device const uchar *packed, device const uchar *scales,
                               device const uint *grouped_routes, uint expert, uint start, uint col0,
                               device bfloat *out, uint lane) {
-  constexpr uint inputs = Up ? LATENT_WIDTH : LATENT_HIDDEN;
-  constexpr uint outputs = Up ? LATENT_HIDDEN : LATENT_WIDTH;
+  constexpr uint inputs = Up ? LatentW : LatentH;
+  constexpr uint outputs = Up ? LatentH : LatentW;
   constexpr uint chunks = inputs / 8u;
   const uint r0 = grouped_routes[start + 0u];
   const uint r1 = Live > 1u ? grouped_routes[start + 1u] : r0;
@@ -636,7 +647,7 @@ inline void latent_dedup_impl(device const bfloat *x, device const uchar *packed
   if constexpr (Live > 3u) store_pair(r3, a3, b3);
 }
 
-#define LATENT_DEDUP(name, up) \
+#define LATENT_DEDUP(name, up, W, H) \
 kernel void name(device const bfloat *x [[buffer(0)]], device const uchar *weight [[buffer(1)]], \
                  device const uchar *scale [[buffer(2)]], device const uint *grouped_routes [[buffer(3)]], \
                  device const uint4 *tile_descs [[buffer(4)]], device bfloat *y [[buffer(5)]], \
@@ -645,33 +656,37 @@ kernel void name(device const bfloat *x [[buffer(0)]], device const uchar *weigh
   if (g.y >= tile_descs[0].x) return; \
   const uint4 desc = tile_descs[1 + g.y]; \
   const uint col0 = (g.x * 8u + sg) * 2u; \
-  if (desc.z == 1u) latent_dedup_impl<up, 1>(x, weight, scale, grouped_routes, desc.x, desc.y, col0, y, lane); \
-  else if (desc.z == 2u) latent_dedup_impl<up, 2>(x, weight, scale, grouped_routes, desc.x, desc.y, col0, y, lane); \
-  else if (desc.z == 3u) latent_dedup_impl<up, 3>(x, weight, scale, grouped_routes, desc.x, desc.y, col0, y, lane); \
-  else latent_dedup_impl<up, 4>(x, weight, scale, grouped_routes, desc.x, desc.y, col0, y, lane); \
+  if (desc.z == 1u) latent_dedup_impl<up, 1, W, H>(x, weight, scale, grouped_routes, desc.x, desc.y, col0, y, lane); \
+  else if (desc.z == 2u) latent_dedup_impl<up, 2, W, H>(x, weight, scale, grouped_routes, desc.x, desc.y, col0, y, lane); \
+  else if (desc.z == 3u) latent_dedup_impl<up, 3, W, H>(x, weight, scale, grouped_routes, desc.x, desc.y, col0, y, lane); \
+  else latent_dedup_impl<up, 4, W, H>(x, weight, scale, grouped_routes, desc.x, desc.y, col0, y, lane); \
 }
-LATENT_DEDUP(latent_expand_dedup, true)
-LATENT_DEDUP(latent_contract_dedup, false)
+LATENT_DEDUP(latent_expand_dedup, true, LATENT_WIDTH, LATENT_HIDDEN)
+LATENT_DEDUP(latent_contract_dedup, false, LATENT_WIDTH, LATENT_HIDDEN)
+LATENT_DEDUP(latent_expand_dedup_flash, true, LATENT_WIDTH_FLASH, LATENT_HIDDEN_FLASH)
+LATENT_DEDUP(latent_contract_dedup_flash, false, LATENT_WIDTH_FLASH, LATENT_HIDDEN_FLASH)
 
 kernel void latent_combine(device const bfloat *values [[buffer(0)]], device const float *weights [[buffer(1)]],
                            device const bfloat *norm [[buffer(2)]], device bfloat *out [[buffer(3)]],
-                           uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                           uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+                           constant uint &latent_width [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                           uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float partial[8];
-  float result[LATENT_WIDTH / 256];
+  const uint slices = latent_width / 256u;
+  float result[6];
   float square = 0;
-  for (uint i = 0; i < LATENT_WIDTH / 256; ++i) {
+  for (uint i = 0; i < slices; ++i) {
     float sum = 0;
     for (uint j = 0; j < LATENT_ROUTES; ++j) {
       const uint route = row * LATENT_ROUTES + j;
-      sum += weights[route] * float(values[route * LATENT_WIDTH + i * 256 + tid]);
+      sum += weights[route] * float(values[ulong(route) * latent_width + i * 256u + tid]);
     }
     result[i] = float(bfloat(sum));
     square += result[i] * result[i];
   }
-  const float scale = rsqrt(text_reduce(square, partial, lane, sg) / LATENT_WIDTH + 1e-5f);
-  for (uint i = 0; i < LATENT_WIDTH / 256; ++i)
-    out[row * LATENT_WIDTH + i * 256 + tid] = bfloat(result[i] * scale * float(norm[i * 256 + tid]));
+  const float scale = rsqrt(text_reduce(square, partial, lane, sg) / float(latent_width) + 1e-5f);
+  for (uint i = 0; i < slices; ++i)
+    out[ulong(row) * latent_width + i * 256u + tid] = bfloat(result[i] * scale * float(norm[i * 256u + tid]));
 }
 
 // Group routes contiguously by expert with tile descriptors (expert, start, count).
@@ -728,30 +743,29 @@ kernel void latent_group(device const uint *routes [[buffer(0)]], device uint *g
   }
 }
 
-// Gather latent activations [rows, LATENT_WIDTH] into contiguous grouped order.
+// Gather latent activations [rows, latent_width] into contiguous grouped order.
 kernel void latent_gather_x(device const bfloat *x [[buffer(0)]], device const uint *grouped_routes [[buffer(1)]],
-                            device bfloat *grouped_x [[buffer(2)]], uint g [[threadgroup_position_in_grid]],
-                            uint tid [[thread_index_in_threadgroup]]) {
-  constexpr uint kQuads = LATENT_WIDTH / 8; // 96
-  if (tid < kQuads) {
-    const uint row = grouped_routes[g] / LATENT_ROUTES;
-    reinterpret_cast<device uint4 *>(grouped_x + ulong(g) * LATENT_WIDTH)[tid] =
-        reinterpret_cast<device const uint4 *>(x + ulong(row) * LATENT_WIDTH)[tid];
-  }
+                            device bfloat *grouped_x [[buffer(2)]], constant uint &latent_width [[buffer(3)]],
+                            uint g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  const uint quads = latent_width / 8u;
+  const uint row = grouped_routes[g] / LATENT_ROUTES;
+  device uint4 *dst = reinterpret_cast<device uint4 *>(grouped_x + ulong(g) * latent_width);
+  device const uint4 *src = reinterpret_cast<device const uint4 *>(x + ulong(row) * latent_width);
+  for (uint q = tid; q < quads; q += 128u) dst[q] = src[q];
 }
 
 // Adaptive M in {8, 16, 32, 48, 64} x N=64 x K=64 MXFP4 prefill tile:
 // 8 KiB single-buffered BF16 weight stage (3 TGs/core), direct device A tensor
 // (zero A staging), software-pipelined DRAM prefetch, noinline per M to avoid
 // register-file inflation across tile heights.
-template<bool Up, ushort M>
+template<bool Up, ushort M, uint LatentW, uint LatentH>
 __attribute__((noinline)) void latent_batch_m(device bfloat *rows_x, device const uchar *packed,
                                               device const uchar *scales, device const uint *grouped_routes,
                                               uint expert, uint col0, uint start, uint row_count,
                                               threadgroup bfloat *w_stage, threadgroup uint *tile_routes,
                                               uint tid, device bfloat *out) {
-  constexpr uint inputs = Up ? LATENT_WIDTH : LATENT_HIDDEN;
-  constexpr uint outputs = Up ? LATENT_HIDDEN : LATENT_WIDTH;
+  constexpr uint inputs = Up ? LatentW : LatentH;
+  constexpr uint outputs = Up ? LatentH : LatentW;
   constexpr ushort N = kExpertColumns, K = kExpertK;
   auto a = tensor(rows_x, dextents<int, 2>{int(inputs), int(M)}, array<int, 2>{1, int(inputs)});
   tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> bt(w_stage, dextents<int, 2>{int(K), int(N)}, array<int, 2>{1, int(K)});
@@ -810,7 +824,7 @@ __attribute__((noinline)) void latent_batch_m(device bfloat *rows_x, device cons
   }
 }
 
-#define LATENT_BATCH(name, up) \
+#define LATENT_BATCH(name, up, W, H) \
 kernel void name(device bfloat *x [[buffer(0)]], device const uchar *weight [[buffer(1)]], \
                  device const uchar *scale [[buffer(2)]], device const uint *grouped_routes [[buffer(3)]], \
                  device const uint4 *tile_descs [[buffer(4)]], device bfloat *y [[buffer(5)]], \
@@ -819,46 +833,49 @@ kernel void name(device bfloat *x [[buffer(0)]], device const uchar *weight [[bu
   threadgroup uint tile_routes[up ? 1 : 64]; \
   if (g.y >= tile_descs[0].x) return; \
   const uint4 desc = tile_descs[1 + g.y]; \
-  constexpr uint inputs = up ? LATENT_WIDTH : LATENT_HIDDEN; \
+  constexpr uint inputs = up ? W : H; \
   device bfloat *rx = x + ulong(desc.y) * inputs; \
   const uint col0 = g.x * kExpertColumns; \
-  if (desc.z <= 8u)       latent_batch_m<up, 8>(rx, weight, scale, grouped_routes, desc.x, col0, desc.y, desc.z, w_stage, tile_routes, tid, y); \
-  else if (desc.z <= 16u) latent_batch_m<up, 16>(rx, weight, scale, grouped_routes, desc.x, col0, desc.y, desc.z, w_stage, tile_routes, tid, y); \
-  else if (desc.z <= 32u) latent_batch_m<up, 32>(rx, weight, scale, grouped_routes, desc.x, col0, desc.y, desc.z, w_stage, tile_routes, tid, y); \
-  else if (desc.z <= 48u) latent_batch_m<up, 48>(rx, weight, scale, grouped_routes, desc.x, col0, desc.y, desc.z, w_stage, tile_routes, tid, y); \
-  else                    latent_batch_m<up, 64>(rx, weight, scale, grouped_routes, desc.x, col0, desc.y, desc.z, w_stage, tile_routes, tid, y); \
+  if (desc.z <= 8u)       latent_batch_m<up, 8, W, H>(rx, weight, scale, grouped_routes, desc.x, col0, desc.y, desc.z, w_stage, tile_routes, tid, y); \
+  else if (desc.z <= 16u) latent_batch_m<up, 16, W, H>(rx, weight, scale, grouped_routes, desc.x, col0, desc.y, desc.z, w_stage, tile_routes, tid, y); \
+  else if (desc.z <= 32u) latent_batch_m<up, 32, W, H>(rx, weight, scale, grouped_routes, desc.x, col0, desc.y, desc.z, w_stage, tile_routes, tid, y); \
+  else if (desc.z <= 48u) latent_batch_m<up, 48, W, H>(rx, weight, scale, grouped_routes, desc.x, col0, desc.y, desc.z, w_stage, tile_routes, tid, y); \
+  else                    latent_batch_m<up, 64, W, H>(rx, weight, scale, grouped_routes, desc.x, col0, desc.y, desc.z, w_stage, tile_routes, tid, y); \
 }
-LATENT_BATCH(latent_expand_batch, true)
-LATENT_BATCH(latent_contract_batch, false)
+LATENT_BATCH(latent_expand_batch, true, LATENT_WIDTH, LATENT_HIDDEN)
+LATENT_BATCH(latent_contract_batch, false, LATENT_WIDTH, LATENT_HIDDEN)
+LATENT_BATCH(latent_expand_batch_flash, true, LATENT_WIDTH_FLASH, LATENT_HIDDEN_FLASH)
+LATENT_BATCH(latent_contract_batch_flash, false, LATENT_WIDTH_FLASH, LATENT_HIDDEN_FLASH)
 
 // Prediction pairs the next embedding with the preceding target readout.
 // Both halves have their own RMS scale.
 kernel void prediction_pair(device const uint *tokens [[buffer(0)]], device const bfloat *table [[buffer(1)]],
                             device const bfloat *hidden [[buffer(2)]], device const bfloat *norm_e [[buffer(3)]],
                             device const bfloat *norm_h [[buffer(4)]], device bfloat *pair [[buffer(5)]],
-                            uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                            uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float partial[8];
-  device const bfloat *x = group.x ? hidden + group.y * WIDE_WIDTH : table + tokens[group.y] * WIDE_WIDTH;
-  device const bfloat *norm = group.x ? norm_h : norm_e;
-  float square = 0;
-  for (uint c = tid; c < WIDE_WIDTH; c += 256) square += float(x[c]) * float(x[c]);
-  const float scale = rsqrt(text_reduce(square, partial, lane, sg) / WIDE_WIDTH + 1e-5f);
-  for (uint c = tid; c < WIDE_WIDTH; c += 256)
-    pair[(2 * group.y + group.x) * WIDE_WIDTH + c] = bfloat(float(x[c]) * scale * float(norm[c]));
-}
-
-kernel void prediction_norm(device const bfloat *row [[buffer(0)]], device const bfloat *norm [[buffer(1)]],
-                            device bfloat *out [[buffer(2)]], uint r [[threadgroup_position_in_grid]],
+                            constant uint &width [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]],
                             uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
                             uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float partial[8];
+  device const bfloat *x = group.x ? hidden + ulong(group.y) * width : table + ulong(tokens[group.y]) * width;
+  device const bfloat *norm = group.x ? norm_h : norm_e;
   float square = 0;
-  for (uint c = tid; c < WIDE_WIDTH; c += 256) {
-    const float x = float(row[r * WIDE_WIDTH + c]);
+  for (uint c = tid; c < width; c += 256) square += float(x[c]) * float(x[c]);
+  const float scale = rsqrt(text_reduce(square, partial, lane, sg) / float(width) + 1e-5f);
+  for (uint c = tid; c < width; c += 256)
+    pair[ulong(2 * group.y + group.x) * width + c] = bfloat(float(x[c]) * scale * float(norm[c]));
+}
+
+kernel void prediction_norm(device const bfloat *row [[buffer(0)]], device const bfloat *norm [[buffer(1)]],
+                            device bfloat *out [[buffer(2)]], constant uint &width [[buffer(3)]],
+                            uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float partial[8];
+  float square = 0;
+  for (uint c = tid; c < width; c += 256) {
+    const float x = float(row[ulong(r) * width + c]);
     square += x * x;
   }
-  const float scale = rsqrt(text_reduce(square, partial, lane, sg) / WIDE_WIDTH + 1e-5f);
-  for (uint c = tid; c < WIDE_WIDTH; c += 256)
-    out[r * WIDE_WIDTH + c] = bfloat(float(row[r * WIDE_WIDTH + c]) * scale * float(norm[c]));
+  const float scale = rsqrt(text_reduce(square, partial, lane, sg) / float(width) + 1e-5f);
+  for (uint c = tid; c < width; c += 256)
+    out[ulong(r) * width + c] = bfloat(float(row[ulong(r) * width + c]) * scale * float(norm[c]));
 }

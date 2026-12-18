@@ -114,22 +114,28 @@ deleting it in the app removes every installation of the model.
 
 ## NemoChonk Nano Preview
 
-Use the [original checkpoint](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
+Use the [Nano checkpoint](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
+or [Flash checkpoint](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview),
 or point `--model-dir` at a local copy. The directory needs `params.json`,
-`tekken.json` and all four `consolidated-*.safetensors` shards. The same
-shards contain the vision encoder and the predictor.
+`tekken.json` and all `consolidated-*.safetensors` shards (4 shards for Nano,
+13 shards for Flash). The same shards contain the vision encoder and the
+predictor.
 
 ```sh
 ./splash serve --model mistralai/NemoChonk-Nano-95B-A7B-Preview \
   --model-dir "$MODEL_DIR" --offline --max-context 1048576
+
+./splash serve --model mistralai/NemoChonk-Flash-422B-A24B-Preview \
+  --model-dir "$FLASH_DIR" --offline --max-context 1048576
 ```
 
 The Metal engine keeps the weights and KV in unified memory. At full
-context the startup reservation is about 67 GiB, plus the memory macOS and
-other applications need. A smaller `--max-context` reduces the KV store.
-`--language-only` skips the vision encoder. Each request starts with empty
-recurrent state and runs alone. Additional requests queue. There is no SSD
-spill, prefix reuse, external draft or LoRA adapter for this target.
+context the startup reservation is about 67 GiB for Nano and about 260 GiB for
+Flash, plus the memory macOS and other applications need. A smaller
+`--max-context` reduces the KV store. `--language-only` skips the vision
+encoder. Each request starts with empty recurrent state and runs alone.
+Additional requests queue. There is no SSD spill, prefix reuse, external draft
+or LoRA adapter for this target.
 
 The target alternates gated delta products and sparse multi-query attention.
 After the first 2,048 positions each query selects up to 2,048 keys from

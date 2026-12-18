@@ -19,18 +19,19 @@ struct PixtralWeights final {
 class Pixtral final : public ImageEncoder {
 public:
   static constexpr uint32_t patch = 14, maxSide = 110, hidden = 2048, intermediate = 6144, output = 3072;
-  Pixtral(metal::MetalBackend &backend, PixtralWeights weights, uint32_t maximumPatches);
+  Pixtral(metal::MetalBackend &backend, PixtralWeights weights, uint32_t maximumPatches, uint32_t outputWidth = output);
   uint32_t maximumPatches() const noexcept override { return patches_; }
   uint64_t arenaBytes() const noexcept override { return bytes_; }
   void encode(metal::CommandGraph &graph, ImageGrid grid, const metal::MetalBuffer &pixels,
               const metal::MetalBuffer &embeddings) const override;
   static void inject(metal::CommandGraph &graph, const metal::MetalBuffer &rows, const metal::MetalBuffer &streams,
-                     uint32_t start, uint32_t count);
+                     uint32_t start, uint32_t count, uint32_t outputWidth = output);
 
 private:
   DenseLinear linear_;
   PixtralWeights weights_;
   uint32_t patches_;
+  uint32_t output_;
   uint64_t bytes_ = 0;
   metal::MetalBuffer zeros_, residual_, norm_, q_, k_, v_, gate_, up_;
 };

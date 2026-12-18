@@ -37,6 +37,28 @@ UNUSABLE = {
         "--ple-file-cache",
         "--loop-adapter",
     },
+    "NemoChonk-Flash-422B-A24B": {
+        "--max-concurrent-requests",
+        "--max-cache-disk",
+        "--expert-memory",
+        "--kv-format",
+        "--activations",
+        "--verify-rows",
+        "--chat-template-file",
+        "--persistent-cache",
+        "--cache-dir",
+        "--max-cache-disk-writes",
+        "--cache-history-spacing",
+        "--sparse-kv-memory",
+        "--state-format",
+        "--cached-states",
+        "--disable-ane",
+        "--recalibrate-ane",
+        "--weights",
+        "--ple-memory",
+        "--ple-file-cache",
+        "--loop-adapter",
+    },
     "Qwen3.8-27B": {
         "--expert-memory",
         "--ple-memory",
@@ -98,6 +120,7 @@ UNUSABLE = {
 # Qwen4-35B-A3B's native window is the runtime's KV ceiling, without YaRN.
 CONTEXT = {
     "NemoChonk-Nano-95B-A7B": (1048576, 1048576),
+    "NemoChonk-Flash-422B-A24B": (1048576, 1048576),
     "Flint": (262144, 262144),
     "Inkling-2-Mini": (1010000, 1010000),
     "Qwen4-35B-A3B": (1048576, 1048576),
@@ -137,7 +160,13 @@ class OptionReportTests(unittest.TestCase):
             {name: family["activations"] for name, family in report.items()},
             {
                 name: "bf16"
-                if name in {"Inkling-2-Mini", "Qwen4-35B-A3B", "NemoChonk-Nano-95B-A7B"}
+                if name
+                in {
+                    "Inkling-2-Mini",
+                    "Qwen4-35B-A3B",
+                    "NemoChonk-Nano-95B-A7B",
+                    "NemoChonk-Flash-422B-A24B",
+                }
                 else "auto"
                 for name in UNUSABLE
             },
@@ -150,7 +179,7 @@ class OptionReportTests(unittest.TestCase):
                 name: ["int8", "bf16", "nvfp4"]
                 if name == "Qwen4-35B-A3B"
                 else ["bf16"]
-                if name == "NemoChonk-Nano-95B-A7B"
+                if name in {"NemoChonk-Nano-95B-A7B", "NemoChonk-Flash-422B-A24B"}
                 else ["int8", "bf16"]
                 for name in UNUSABLE
             },

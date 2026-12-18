@@ -16,7 +16,7 @@ public:
   static constexpr uint32_t maximumContext = NemoChonk::maximumContext;
   static constexpr uint32_t vocabulary = NemoChonk::vocabulary;
   static constexpr uint32_t imagePatchPixels = NemoChonk::imagePatchPixels;
-  static uint64_t requiredBytes(uint32_t context);
+  static uint64_t requiredBytes(const std::filesystem::path &directory, uint32_t context);
   ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context, uint32_t imagePatches);
   ~ResidentDecoder() override;
   [[nodiscard]] CommandLimits commandLimits() const noexcept override;

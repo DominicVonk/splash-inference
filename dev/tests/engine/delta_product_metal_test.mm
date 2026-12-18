@@ -175,6 +175,116 @@ void verify(Fixture &f) {
   require(refused.empty(), "invalid inputs left work in the graph");
 }
 
+void verifyFlash(MetalBackend &backend) {
+  constexpr uint32_t heads = 40, rows = 7;
+  constexpr float lowerBound = -20.0F;
+  const auto widths = DeltaProduct::widthsFor(heads);
+  const uint32_t outW = DeltaProduct::outputWidth(heads);
+  const uint32_t packedW = DeltaProduct::packedWidth(heads);
+  const uint64_t stateBytes = DeltaProduct::stateBytesFor(heads);
+  std::mt19937 rng(4040);
+  auto values = [&](uint64_t count, float base = 0.0F) {
+    auto b = sharedBuffer(backend, count * 2);
+    auto *x = static_cast<uint16_t *>(b.contents());
+    for (uint64_t i = 0; i < count; ++i) x[i] = roundBfloat16(base + float(int(rng() % 41) - 20) / 32.0F);
+    return b;
+  };
+  DeltaProductWeights w;
+  DeltaProductBuffers b;
+  for (uint32_t i = 0; i < 3; ++i) {
+    w.convolution[i] = values(widths[i] * GDP_TAPS);
+    b.projected[i] = values(widths[i] * rows);
+    b.convolved[i] = sharedBuffer(backend, widths[i] * rows * 4);
+  }
+  w.logA = values(heads, 2.0F); // exp(2) ~= 7.4 so large decay triggers -20 clamp
+  w.bias = values(heads, 3.0F);
+  w.norm = values(outW, 1.0F);
+  b.strength = values(heads * GDP_STEPS * rows);
+  b.decay = values(heads * rows, 4.0F);
+  b.gate = values(outW * rows);
+  b.recurrent = sharedBuffer(backend, outW * rows * 4);
+  b.output = sharedBuffer(backend, outW * rows * 2);
+
+  auto makeState = [&](uint32_t slots = 1) {
+    DeltaProductState s;
+    s.memory = sharedBuffer(backend, slots * stateBytes);
+    std::memset(s.memory.contents(), 0, s.memory.sizeBytes());
+    for (uint32_t i = 0; i < 3; ++i) {
+      s.history[i] = sharedBuffer(backend, slots * widths[i] * (GDP_TAPS - 1) * 2);
+      std::memset(s.history[i].contents(), 0, s.history[i].sizeBytes());
+    }
+    return s;
+  };
+
+  auto full = makeState();
+  {
+    CommandGraph g;
+    DeltaProduct::add(g, w, full, b, rows, false, heads, lowerBound);
+    static_cast<void>(backend.submitCommandAsync(g.dispatches()).wait());
+  }
+  const auto *output = static_cast<const uint16_t *>(b.output.contents());
+  const std::vector<uint16_t> reference(output, output + outW * rows);
+  bool sawClamp = false;
+  for (uint32_t h = 0; h < heads; ++h) {
+    std::array<double, GDP_KEY> memory{};
+    const uint32_t col = h * 7 % GDP_VALUE;
+    for (uint32_t t = 0; t < rows; ++t) {
+      const uint32_t r = t * heads + h;
+      const double rawLogDecay = -std::exp(double(value(w.logA, h))) *
+                                 std::log1p(std::exp(double(value(b.decay, r) + value(w.bias, h))));
+      if (rawLogDecay < double(lowerBound)) sawClamp = true;
+      const double decay = std::exp(std::max(rawLogDecay, double(lowerBound)));
+      for (auto &v : memory) v *= decay;
+      const auto *keys = static_cast<const float *>(b.convolved[1].contents());
+      const auto *vals = static_cast<const float *>(b.convolved[2].contents());
+      for (uint32_t j = 0; j < GDP_STEPS; ++j) {
+        const uint32_t step = r * GDP_STEPS + j;
+        const double beta = 1.0 / (1.0 + std::exp(-double(value(b.strength, step))));
+        const float *key = keys + step * GDP_KEY;
+        double prediction = 0;
+        for (uint32_t d = 0; d < GDP_KEY; ++d) prediction += memory[d] * key[d];
+        const double update = beta * (vals[step * GDP_VALUE + col] - prediction);
+        for (uint32_t d = 0; d < GDP_KEY; ++d) memory[d] += key[d] * update;
+      }
+    }
+    const auto *actual = static_cast<const float *>(full.memory.contents()) + (h * GDP_VALUE + col) * GDP_KEY;
+    for (uint32_t d = 0; d < GDP_KEY; ++d)
+      require(std::abs(actual[d] - memory[d]) < 1e-5, "Flash 40-head delta product differs from clamped scalar state");
+  }
+  require(sawClamp, "Flash delta test did not exercise -20.0 lower bound");
+
+  // Packed 40-head layout matches unpacked bit-for-bit.
+  auto packedState = makeState();
+  auto packedBuf = sharedBuffer(backend, uint64_t{rows} * packedW * 2);
+  std::memset(packedBuf.contents(), 0, packedBuf.sizeBytes());
+  auto *dst = static_cast<uint16_t *>(packedBuf.contents());
+  auto copyField = [&](const MetalBuffer &srcBuf, uint32_t width, uint32_t offset) {
+    const auto *src = static_cast<const uint16_t *>(srcBuf.contents());
+    for (uint32_t r = 0; r < rows; ++r)
+      std::memcpy(dst + uint64_t{r} * packedW + offset, src + uint64_t{r} * width, width * 2);
+  };
+  uint32_t off = 0;
+  for (uint32_t i = 0; i < 3; ++i) {
+    copyField(b.projected[i], widths[i], off);
+    off += widths[i];
+  }
+  copyField(b.gate, outW, off);
+  off += outW;
+  copyField(b.strength, heads * GDP_STEPS, off);
+  off += heads * GDP_STEPS;
+  copyField(b.decay, heads, off);
+  DeltaProductBuffers pb = b;
+  pb.packed = packedBuf;
+  pb.output = sharedBuffer(backend, outW * rows * 2);
+  CommandGraph pg;
+  DeltaProduct::add(pg, w, packedState, pb, rows, false, heads, lowerBound);
+  static_cast<void>(backend.submitCommandAsync(pg.dispatches()).wait());
+  const auto *pOut = static_cast<const uint16_t *>(pb.output.contents());
+  require(std::equal(reference.begin(), reference.end(), pOut), "Flash packed 40-head GDP changed output");
+  require(!std::memcmp(full.memory.contents(), packedState.memory.contents(), stateBytes),
+          "Flash packed 40-head GDP changed state");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -183,7 +293,8 @@ int main(int argc, char **argv) {
     MetalBackend backend(argv[1]);
     Fixture f(backend);
     verify(f);
-    std::cout << "delta product passed\n";
+    verifyFlash(backend);
+    std::cout << "delta product (Nano + Flash 40-head clamped) passed\n";
     return 0;
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';

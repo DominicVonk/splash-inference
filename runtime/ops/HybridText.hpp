@@ -2,6 +2,7 @@
 
 #include "metal/CommandGraph.hpp"
 #include "metal/abi/LatentExperts.h"
+#include "metal/abi/SparseSelect.h"
 #include "ops/DeltaProduct.hpp"
 #include "ops/DenseLinear.hpp"
 
@@ -58,11 +59,24 @@ struct SparseHistory final {
   metal::MetalBuffer index, indexScales;
 };
 
+struct HybridTextConfig final {
+  uint32_t dim = WIDE_WIDTH;
+  uint32_t denseHidden = 12288;
+  uint32_t sparseQueryHeads = SPARSE_QUERY_HEADS;
+  uint32_t sparseIndexHeads = SPARSE_INDEX_HEADS;
+  uint32_t gdpHeads = GDP_HEADS;
+  uint32_t latentWidth = LATENT_WIDTH;
+  uint32_t latentHidden = LATENT_HIDDEN;
+  bool routerBiasInLogits = false;
+  bool mtpShortcutMoe = true;
+};
+
 // Scratch belongs to one command at a time. Each layer consumes the preceding
 // layer's residuals in place. The routed path's input survives the mixer.
 class HybridText final {
 public:
-  HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t context);
+  HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t context, HybridTextConfig config = {});
+  const HybridTextConfig &config() const noexcept { return config_; }
   void embed(metal::CommandGraph &graph, const metal::MetalBuffer &tokens, const metal::MetalBuffer &table,
              uint32_t rows) const;
   void read(metal::CommandGraph &graph, const WideReader &reader, const metal::MetalBuffer &out, uint32_t rows) const;
@@ -70,7 +84,8 @@ public:
   void project(metal::CommandGraph &graph, const TextMatrix &matrix, const metal::MetalBuffer &input,
                const metal::MetalBuffer &out, uint32_t rows, bool floatOutput = false) const;
   void dense(metal::CommandGraph &graph, const TextMatrix &up, const TextMatrix &down, uint32_t rows) const;
-  void routed(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows) const;
+  void routed(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows,
+              const metal::MetalBuffer *source = nullptr) const;
   void attention(metal::CommandGraph &graph, const SparseWeights &weights, const SparseHistory &cache,
                  uint32_t offset, uint32_t rows, SparsePass pass = SparsePass::Target) const;
   void predict(metal::CommandGraph &graph, const PredictionWeights &weights, const SparseHistory &cache,
@@ -90,6 +105,7 @@ public:
 private:
   metal::MetalBackend &backend_;
   DenseLinear linear_;
+  HybridTextConfig config_;
   uint32_t capacity_, context_;
   metal::MetalBuffer zeros_, expanded_, latent_, logits_, routes_, grouped_, tileDescs_, groupedLatent_, scales_,
       expertHidden_, expertOut_, routedOut_;

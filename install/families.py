@@ -213,6 +213,13 @@ FAMILIES = (
         SamplingDefaults(temperature=0.0, top_p=1.0, top_k=0),
         image_format=PIXTRAL_IMAGES,
     ),
+    ModelFamily(
+        "NemoChonk-Flash-422B-A24B",
+        None,
+        TEKKEN,
+        SamplingDefaults(temperature=0.0, top_p=1.0, top_k=0),
+        image_format=PIXTRAL_IMAGES,
+    ),
 )
 
 

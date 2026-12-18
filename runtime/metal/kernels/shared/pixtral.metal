@@ -66,7 +66,8 @@ kernel void pixtral_merge(device const bfloat *x [[buffer(0)]], device bfloat *o
 }
 
 kernel void pixtral_inject(device const bfloat *rows [[buffer(0)]], device float *streams [[buffer(1)]],
-                           constant uint &start [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+                           constant uint2 &params [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+  const uint start = params.x, width = params.y;
   for (uint j = 0; j < 3; ++j)
-    streams[((start + i / 3072) * 3 + j) * 3072 + i % 3072] = float(rows[i]);
+    streams[((start + i / width) * 3 + j) * width + i % width] = float(rows[i]);
 }

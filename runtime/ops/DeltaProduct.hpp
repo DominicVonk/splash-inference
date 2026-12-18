@@ -30,12 +30,24 @@ struct DeltaProductBuffers final {
 // Projections and history are bf16. Convolved rows and state are fp32.
 class DeltaProduct final {
 public:
+  static constexpr std::array<uint32_t, 3> widthsFor(uint32_t heads) noexcept {
+    return {heads * GDP_KEY, heads * GDP_STEPS * GDP_KEY, heads * GDP_STEPS * GDP_VALUE};
+  }
+  static constexpr uint32_t outputWidth(uint32_t heads) noexcept { return heads * GDP_VALUE; }
+  static constexpr uint32_t packedWidth(uint32_t heads) noexcept {
+    const uint32_t raw = heads * (GDP_KEY + GDP_STEPS * GDP_KEY + GDP_STEPS * GDP_VALUE + GDP_VALUE + GDP_STEPS + 1u);
+    return ((raw + 63u) / 64u) * 64u;
+  }
+  static constexpr uint64_t stateBytesFor(uint32_t heads) noexcept {
+    return uint64_t{outputWidth(heads)} * GDP_KEY * sizeof(float);
+  }
   static constexpr std::array<uint32_t, 3> widths{GDP_Q, GDP_K, GDP_V};
-  static constexpr uint64_t stateBytes = GDP_OUTPUT * GDP_KEY * sizeof(float);
+  static constexpr uint64_t stateBytes = uint64_t{GDP_HEADS} * GDP_KEY * GDP_VALUE * 4;
   static void add(metal::CommandGraph &graph, const DeltaProductWeights &weights, DeltaProductState &state,
-                  const DeltaProductBuffers &buffers, uint32_t rows, bool capture = false);
+                  const DeltaProductBuffers &buffers, uint32_t rows, bool capture = false, uint32_t heads = GDP_HEADS,
+                  float decayLowerBound = -__builtin_inff());
   // A verified prefix selects its final row's snapshot slot without copying.
-  static void commit(DeltaProductState &state, uint32_t acceptedRows);
+  static void commit(DeltaProductState &state, uint32_t acceptedRows, uint32_t heads = GDP_HEADS);
 };
 
 } // namespace splash::ops
