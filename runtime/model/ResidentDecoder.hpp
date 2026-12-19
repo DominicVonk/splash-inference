@@ -16,6 +16,7 @@ public:
   static constexpr std::string_view family = NemoChonk::family;
   static constexpr uint32_t maximumContext = NemoChonk::maximumContext;
   static constexpr uint32_t vocabulary = NemoChonk::vocabulary;
+  static constexpr bool imageRowSeparators = NemoChonk::imageRowSeparators;
   static constexpr uint32_t imagePatchPixels = NemoChonk::imagePatchPixels;
   using ExpertStreaming = NemoExpertStreaming;
   static bool trunkIsQ8(const std::filesystem::path &directory) { return NemoChonk::trunkIsQ8(directory); }
@@ -26,14 +27,16 @@ public:
     return NemoChonk::totalExpertMemoryBytes(directory);
   }
   static uint64_t nonExpertBytes(const std::filesystem::path &directory, uint32_t context, uint32_t lanes = 1,
-                                 bool quantizeTrunk = false) {
-    return NemoChonk::nonExpertBytes(directory, context, lanes, quantizeTrunk);
+                                 bool quantizeTrunk = false, bool externalDraft = false) {
+    return NemoChonk::nonExpertBytes(directory, context, lanes, quantizeTrunk, externalDraft);
   }
   static uint64_t requiredBytes(const std::filesystem::path &directory, uint32_t context, uint32_t lanes = 1,
-                                bool quantizeTrunk = false, uint64_t expertMemoryBytes = 0);
+                                bool quantizeTrunk = false, uint64_t expertMemoryBytes = 0,
+                                bool externalDraft = false);
   ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
                   uint32_t imagePatches, uint32_t lanes = 1, bool quantizeTrunk = false,
-                  NemoExpertStreaming expertStreaming = {});
+                  NemoExpertStreaming expertStreaming = {},
+                  std::optional<std::filesystem::path> draftDirectory = std::nullopt);
   ~ResidentDecoder() override;
   [[nodiscard]] CommandLimits commandLimits() const noexcept override;
   [[nodiscard]] StateAdmission begin(const ModelRequest &request) override;

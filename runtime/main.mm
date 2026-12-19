@@ -334,8 +334,12 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   const auto targetDir = resources.modelRoot / "target";
   const bool quantizeTrunk = resources.weights == model::gguf::Float16Weights::Q8_0;
   const bool q8Trunk = quantizeTrunk || ResidentModel::trunkIsQ8(targetDir);
+  const auto draftPath = resources.modelRoot / "draft";
+  const std::optional<std::filesystem::path> draftDir =
+      std::filesystem::is_directory(draftPath) ? std::optional{draftPath} : std::nullopt;
+  const bool externalDraft = draftDir.has_value();
   ResidentModel::ExpertStreaming expertStreaming{};
-  const uint64_t residentBytes = ResidentModel::requiredBytes(targetDir, context, lanes, q8Trunk, 0);
+  const uint64_t residentBytes = ResidentModel::requiredBytes(targetDir, context, lanes, q8Trunk, 0, externalDraft);
   const uint64_t minExperts = ResidentModel::minimumExpertMemoryBytes(targetDir);
   const uint64_t allExperts = ResidentModel::totalExpertMemoryBytes(targetDir);
   const uint64_t charged = governor.snapshot().chargedBytes;
@@ -353,7 +357,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
       break;
     case StreamedSetting::Mode::Auto:
       if (residentBytes > budget) {
-        const uint64_t nonExpert = ResidentModel::nonExpertBytes(targetDir, context, lanes, q8Trunk);
+        const uint64_t nonExpert = ResidentModel::nonExpertBytes(targetDir, context, lanes, q8Trunk, externalDraft);
         if (budget < nonExpert + minExperts)
           throw UsageError("resident target needs at least " + std::to_string((nonExpert + minExperts) >> 20) +
                            " MiB with streamed experts (budget " + std::to_string(budget >> 20) + " MiB)");
@@ -371,10 +375,11 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
                    : std::clamp(static_cast<uint64_t>(double(expertStreaming.memoryBytes) * model::kExpertFloorShare),
                                 minExperts, expertStreaming.memoryBytes))
             : 0;
-    const auto bytes = ResidentModel::requiredBytes(targetDir, context, lanes, q8Trunk, startupExpertBytes);
+    const auto bytes =
+        ResidentModel::requiredBytes(targetDir, context, lanes, q8Trunk, startupExpertBytes, externalDraft);
     const auto result = admit(bytes, [&] {
       target = std::make_unique<ResidentModel>(backend, targetDir, context, core.maxImagePatches, lanes, quantizeTrunk,
-                                               expertStreaming);
+                                               expertStreaming, draftDir);
     });
     if (!result)
       throw UsageError("resident target needs " + std::to_string(bytes >> 20) + " MiB: " +
@@ -394,6 +399,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   connectToGovernor(core, governor);
   protocol::ProtocolLimits limits;
   limits.imagePatchPixels = core.imagePatchPixels;
+  limits.imageRowSeparators = ResidentModel::imageRowSeparators;
   limits.maxPromptTokens = limits.maxLogicalOutputTokens = context;
   NativeRuntime loop(config.nativeLoop, cache, *target, transport.outputSink(), limits);
   MemoryControl control(governor, backend, loop);

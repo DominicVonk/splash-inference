@@ -137,6 +137,16 @@ absent) and `mmproj-*.gguf` Pixtral vision projectors (`BF16` preferred over
 ./splash serve --model unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-Q4_K_XL
 ```
 
+By default NemoChonk uses its built-in MTP predictor (`mtp_layers.0` or
+companion `mtp-*.gguf`). To draft with an external DFlash2 checkpoint instead
+(e.g. a Hub repo or local directory trained against Nano's `[5, 21, 39, 57, 72]`
+hidden taps), pass `--draft-model`:
+
+```sh
+./splash serve --model mistralai/NemoChonk-Nano-95B-A7B-Preview \
+  --draft-model DominicVonk/NemoChonk-Nano-95B-A7B-DFlash2
+```
+
 The Metal engine keeps the weights and KV in unified memory. At full
 context the startup reservation is about 67 GiB for Nano and about 260 GiB for
 Flash, plus the memory macOS and other applications need. A smaller
