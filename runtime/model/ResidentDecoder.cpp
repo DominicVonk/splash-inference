@@ -14,7 +14,7 @@ namespace splash::model {
 namespace {
 
 constexpr uint32_t kRows = 4096;
-constexpr uint32_t kStreamedRows = 8192;
+constexpr uint32_t kStreamedRows = 4096;
 constexpr uint32_t kEnd = 2, kTools = 5, kCall = 9, kArgs = 32, kThink = 34, kEndThink = 35;
 constexpr uint32_t kText = NemoChonk::firstTextToken;
 
@@ -94,6 +94,7 @@ struct ResidentDecoder::Sequence final {
   std::optional<ThinkingBudget> budget;
   uint32_t prefill = 0, limit = 0, generated = 0;
   double mtpAcceptEma = 0.70;
+  uint32_t mtpCooldown = 0;
   uint32_t fullDraftRemaining = 0;
   LookupIndex lookup;
   std::vector<uint32_t> mask, scoreTokens;
@@ -131,7 +132,7 @@ struct ResidentDecoder::Sequence final {
   // Past the sparse key limit, each target step also pays for selection.
   bool longContext() const { return prefill + generated > SPARSE_KEYS; }
 
-  uint32_t targetProposals(uint32_t activeLanes) const {
+  uint32_t targetProposals(uint32_t activeLanes, bool streamedExperts) const {
     if (!predicts() || limit <= generated) return 0;
     const uint32_t remaining = limit - generated;
     uint32_t cap = NemoChonk::predictionDepth;
@@ -144,14 +145,14 @@ struct ResidentDecoder::Sequence final {
       cap = 1;
     } else if (activeLanes == 2) {
       cap = mtpAcceptEma >= 0.70 ? 3u : 2u;
-    } else if (!longContext() && mtpAcceptEma < 0.18) {
-      // Short requests favor fewer expert reads. For long contexts keep
-      // one draft so the acceptance estimate can recover after a miss.
+    } else if (!longContext() && mtpCooldown > 0) {
       return 0;
     } else if (sampling.temperature > 0.0) {
-      cap = mtpAcceptEma >= 0.65 ? 3u : (mtpAcceptEma >= 0.30 ? 2u : 1u);
+      const double t3 = streamedExperts ? 0.62 : 0.55;
+      cap = mtpAcceptEma >= t3 ? 3u : (mtpAcceptEma >= 0.25 ? 2u : 1u);
     } else {
-      cap = mtpAcceptEma >= 0.45 ? 3u : (mtpAcceptEma >= 0.25 ? 2u : 1u);
+      const double t3 = streamedExperts ? 0.60 : 0.40;
+      cap = mtpAcceptEma >= t3 ? 3u : (mtpAcceptEma >= 0.22 ? 2u : 1u);
     }
     return std::min(cap, remaining);
   }
@@ -160,7 +161,15 @@ struct ResidentDecoder::Sequence final {
     if (!drafted) return;
     const uint32_t denom = std::min(drafted, accepted + 1);
     const double observed = double(accepted) / double(denom);
-    mtpAcceptEma = 0.75 * mtpAcceptEma + 0.25 * observed;
+    mtpAcceptEma = 0.85 * mtpAcceptEma + 0.15 * observed;
+    if (!longContext() && mtpAcceptEma < 0.10) {
+      mtpCooldown = 4;
+      mtpAcceptEma = 0.22;
+    }
+  }
+
+  void noteMtpSkipped() {
+    if (mtpCooldown > 0) --mtpCooldown;
   }
 
   bool usesGpuVerifyArgmax() const {
@@ -457,8 +466,8 @@ struct ResidentDecoder::Sequence final {
 };
 
 uint64_t ResidentDecoder::requiredBytes(uint32_t context, uint32_t lanes, bool quantizeTrunk,
-                                        uint64_t expertMemoryBytes) {
-  return NemoChonk::requiredBytes(context, lanes, quantizeTrunk, expertMemoryBytes);
+                                        uint64_t expertMemoryBytes, bool vision) {
+  return NemoChonk::requiredBytes(context, lanes, quantizeTrunk, expertMemoryBytes, vision);
 }
 
 ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
@@ -774,7 +783,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     const auto &item = items[c.itemIndex];
     auto &s = *sequences_.at(c.requestId);
     auto &result = step->results[c.itemIndex];
-    uint32_t count = model_.hasPredictor() ? s.targetProposals(activeLanes) : 0u;
+    uint32_t count = model_.hasPredictor() ? s.targetProposals(activeLanes, model_.streamsExperts()) : 0u;
     uint32_t extCount = 0;
     std::array<uint32_t, NemoChonk::maxExternalProposals> lookupToks{};
     std::span<const uint32_t> submitTokens = result.outputTokens;
@@ -840,6 +849,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
         auto &s = *sequences_.at(e.requestId);
         auto &r = results[e.resultIndex];
         if (!e.count) {
+          s.noteMtpSkipped();
           if (e.gpuArgmax) {
             model_.finishStep(e.lane, false);
             const uint32_t next = model_.verifiedArgmax(0, e.lane);
