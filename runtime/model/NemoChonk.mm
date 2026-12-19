@@ -61,7 +61,7 @@ struct Layer final {
 };
 
 struct Weights final {
-  MetalBuffer embedding;
+  TextMatrix embedding;
   std::vector<Layer> layers;
   ops::WideReader readout;
   TextMatrix output;
@@ -219,7 +219,7 @@ public:
 
   Weights load() const {
     Weights result;
-    result.embedding = tensor("tok_embeddings.weight", {NemoChonk::vocabulary, WIDE_WIDTH});
+    result.embedding = trunkMatrix("tok_embeddings", NemoChonk::vocabulary, WIDE_WIDTH);
     for (size_t i = 0; i < kLayers.size(); ++i) {
       if (kLayers[i] == 'E') continue;
       result.layers.push_back(loadLayer(i));
@@ -612,13 +612,14 @@ void permuteGdpRows(const uint8_t *src, uint8_t *dst, uint32_t dim, uint64_t row
   }
 }
 
-void unpackGgmlQ8Row(const uint8_t *rowRaw, int8_t *dstCode, uint16_t *dstScale, uint32_t in) noexcept {
+void unpackGgmlQ8Row(const uint8_t *rowRaw, int8_t *dstCode, uint16_t *dstScale, uint32_t in,
+                     bool keepFp16Scales = false) noexcept {
   const uint32_t blocks = in / 32u;
   for (uint32_t b = 0; b < blocks; ++b) {
     const uint8_t *blk = rowRaw + uint64_t{b} * 34u;
     uint16_t d16 = 0;
     std::memcpy(&d16, blk, 2);
-    dstScale[b] = floatToBf16(fp16ToFloat(d16));
+    dstScale[b] = keepFp16Scales ? d16 : floatToBf16(fp16ToFloat(d16));
     std::memcpy(dstCode + b * 32u, blk + 2, 32u);
   }
 }
@@ -807,8 +808,7 @@ public:
     if (hasPredictorOut) *hasPredictorOut = hasPred;
 
     Weights result;
-    result.embedding = tensorBf16(target_, "token_embd.weight", {WIDE_WIDTH, NemoChonk::vocabulary},
-                                  NemoChonk::vocabulary, WIDE_WIDTH, true);
+    result.embedding = embeddingMatrix(target_, "token_embd.weight", NemoChonk::vocabulary, WIDE_WIDTH);
     result.layers.reserve(kGgufBlocks.size());
     for (size_t b = 0; b < kGgufBlocks.size(); ++b) result.layers.push_back(loadBlock(b));
     result.readout = reader(target_, "hc_head_read.weight", "output_norm.weight");
@@ -971,13 +971,13 @@ private:
   }
 
   TextMatrix packQ8Parts(const GgufFile &file, const std::string &label, std::vector<MatrixPart> parts,
-                         uint32_t totalRows, uint32_t in) {
-    if (!storage_) return {{}, totalRows, in};
+                         uint32_t totalRows, uint32_t in, bool keepFp16Scales = false) {
+    if (!storage_) return {{}, totalRows, in, {}, keepFp16Scales};
     const uint64_t codeBytes = uint64_t{totalRows} * in;
     const uint64_t scaleBytes = uint64_t{totalRows} * (in / 32u) * 2u;
     auto combined = storage_->loadBuffer(
         label, codeBytes + scaleBytes,
-        [&file, parts = std::move(parts), in, codeBytes](std::span<uint8_t> dst, const MetalBuffer &) {
+        [&file, parts = std::move(parts), in, codeBytes, keepFp16Scales](std::span<uint8_t> dst, const MetalBuffer &) {
           std::memset(dst.data(), 0, dst.size());
           auto *codes = reinterpret_cast<int8_t *>(dst.data());
           auto *scales = reinterpret_cast<uint16_t *>(dst.data() + codeBytes);
@@ -999,7 +999,7 @@ private:
               auto run = [&](uint32_t rBegin, uint32_t rEnd) {
                 for (uint32_t r = rBegin; r < rEnd; ++r)
                   unpackGgmlQ8Row(srcBase + uint64_t{r} * rowBytes, codes + (rowOff + r) * in,
-                                  scales + (rowOff + r) * blocks, in);
+                                  scales + (rowOff + r) * blocks, in, keepFp16Scales);
               };
               if (part.rows < 512u || workers == 1u) {
                 run(0, part.rows);
@@ -1043,7 +1043,16 @@ private:
             rowOff += part.rows;
           }
         });
-    return {backend_->view(combined, 0, codeBytes), totalRows, in, backend_->view(combined, codeBytes, scaleBytes)};
+    return {backend_->view(combined, 0, codeBytes), totalRows, in, backend_->view(combined, codeBytes, scaleBytes),
+            keepFp16Scales};
+  }
+
+  TextMatrix embeddingMatrix(const GgufFile &file, const std::string &name, uint32_t out, uint32_t in) {
+    const GgufTensor &t = requireTensor(file, name, {in, out}, {ggml::kBF16, ggml::kQ8_0});
+    countTrunk(t.type, out, in);
+    if (t.type == ggml::kQ8_0) return packQ8Parts(file, name + ".q8", {{t, out, 0u}}, out, in, true);
+    if (quantizeTrunk_) return packQ8Parts(file, name + ".q8", {{t, out, 0u}}, out, in, false);
+    return {packBf16Parts(file, name, {{t, out, 0u}}, out, in), out, in};
   }
 
   TextMatrix trunkMatrix(const GgufFile &file, const std::string &name, uint32_t out, uint32_t in) {
@@ -1513,20 +1522,25 @@ uint64_t NemoChonk::minimumExpertMemoryBytes() noexcept { return LatentExpertSto
 
 uint64_t NemoChonk::totalExpertMemoryBytes() noexcept { return LatentExpertStore::totalBytes(expertLayers); }
 
-uint64_t NemoChonk::nonExpertBytes(uint32_t context, uint32_t lanes, bool quantizeTrunk) {
+uint64_t NemoChonk::nonExpertBytes(uint32_t context, uint32_t lanes, bool quantizeTrunk, bool vision) {
   if (!lanes || lanes > ExecutionLimits::maximumBatchWidth)
     throw std::invalid_argument("invalid NemoChonk lane count");
-  const uint64_t base = quantizeTrunk ? (12ULL << 30) : (16ULL << 30);
+  const uint64_t base = (quantizeTrunk ? (6656ULL << 20) : (11904ULL << 20)) + (vision ? (1408ULL << 20) : 0ULL);
+  const uint64_t scoresBytes = uint64_t{64} * context * 4;
+  // HybridText falls back to a standalone scores_ allocation when scores_ cannot
+  // fit past the sparse attention views inside expertHidden_ (~150 MiB at 4096 rows).
+  const uint64_t longContextScratch = scoresBytes > (150ULL << 20) ? scoresBytes : 0ULL;
   const uint64_t extraLanes = uint64_t{lanes - 1} * (224ULL << 20);
-  return base + extraLanes + uint64_t{poolPageCount(context, lanes)} * pageBytes();
+  return base + longContextScratch + extraLanes + uint64_t{poolPageCount(context, lanes)} * pageBytes();
 }
 
-uint64_t NemoChonk::requiredBytes(uint32_t context, uint32_t lanes, bool quantizeTrunk, uint64_t expertMemoryBytes) {
+uint64_t NemoChonk::requiredBytes(uint32_t context, uint32_t lanes, bool quantizeTrunk, uint64_t expertMemoryBytes,
+                                  bool vision) {
   if (!lanes || lanes > ExecutionLimits::maximumBatchWidth)
     throw std::invalid_argument("invalid NemoChonk lane count");
   if (expertMemoryBytes > 0)
-    return nonExpertBytes(context, lanes, quantizeTrunk) + std::min(expertMemoryBytes, totalExpertMemoryBytes());
-  const uint64_t base = quantizeTrunk ? (58ULL << 30) : (62ULL << 30);
+    return nonExpertBytes(context, lanes, quantizeTrunk, vision) + std::min(expertMemoryBytes, totalExpertMemoryBytes());
+  const uint64_t base = (quantizeTrunk ? (58ULL << 30) : (62ULL << 30)) + (vision ? (1408ULL << 20) : 0ULL);
   const uint64_t extraLanes = uint64_t{lanes - 1} * (224ULL << 20);
   return base + extraLanes + uint64_t{poolPageCount(context, lanes)} * pageBytes();
 }
@@ -1602,6 +1616,7 @@ struct NemoChonk::Impl final {
         LatentExpertStoreOptions opts;
         opts.memoryBytes = expertStreaming.memoryBytes;
         opts.floorBytes = expertStreaming.floorBytes;
+        opts.elasticChunkBytes = 512ULL << 20;
         opts.prefillLayers = targetMoELayers;
         opts.checkSources = [src = source] { src->checkUnchanged(); };
         expertStore = std::make_shared<LatentExpertStore>(backend, std::move(streamSources), source, std::move(opts));
@@ -1643,6 +1658,7 @@ struct NemoChonk::Impl final {
         LatentExpertStoreOptions opts;
         opts.memoryBytes = expertStreaming.memoryBytes;
         opts.floorBytes = expertStreaming.floorBytes;
+        opts.elasticChunkBytes = 512ULL << 20;
         opts.prefillLayers = targetMoELayers;
         opts.checkSources = [owner] {
           owner->target->checkUnchanged();
@@ -1728,8 +1744,10 @@ struct NemoChonk::Impl final {
                          cache("index keys", positions * SPARSE_INDEX_WIDTH),
                          cache("index scales", positions)});
     if (hasPredictor) {
-      history.push_back({cache("predictor keys", positions * SPARSE_MQA_WIDTH * 2), {},
-                         cache("predictor values", positions * SPARSE_MQA_WIDTH * 2), {},
+      history.push_back({cache("predictor keys", positions * SPARSE_MQA_WIDTH),
+                         cache("predictor key scales", positions * (SPARSE_MQA_WIDTH / 128u)),
+                         cache("predictor values", positions * SPARSE_MQA_WIDTH),
+                         cache("predictor value scales", positions * (SPARSE_MQA_WIDTH / 128u)),
                          cache("predictor index", positions * SPARSE_INDEX_WIDTH),
                          cache("predictor index scales", positions)});
     }
@@ -2367,7 +2385,7 @@ void NemoChonk::finishStep(uint32_t laneIndex, bool copyLogits) {
 uint64_t NemoChonk::pageBytes() {
   const uint64_t targetLayers = static_cast<uint64_t>(std::ranges::count(kLayers, '*'));
   const uint64_t targetPerToken = 2 * (SPARSE_MQA_WIDTH + SPARSE_MQA_WIDTH / 128u) + SPARSE_INDEX_WIDTH + 1u;
-  const uint64_t predictorPerToken = 2 * SPARSE_MQA_WIDTH * 2 + SPARSE_INDEX_WIDTH + 1u;
+  const uint64_t predictorPerToken = targetPerToken;
   return kv::kPageTokens * (targetLayers * targetPerToken + predictorPerToken);
 }
 

@@ -77,9 +77,9 @@ public:
   static void inspectVisionGguf(const std::filesystem::path &visionDirectory, SourceContents contents);
   static uint64_t minimumExpertMemoryBytes() noexcept;
   static uint64_t totalExpertMemoryBytes() noexcept;
-  static uint64_t nonExpertBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false);
+  static uint64_t nonExpertBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false, bool vision = false);
   static uint64_t requiredBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false,
-                                uint64_t expertMemoryBytes = 0);
+                                uint64_t expertMemoryBytes = 0, bool vision = false);
   NemoChonk(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context, uint32_t chunk,
             uint32_t imagePatches = 0, uint32_t lanes = 1, bool quantizeTrunk = false,
             NemoExpertStreaming expertStreaming = {});
