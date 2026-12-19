@@ -165,14 +165,9 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
                       : (epilogue == TextEpilogue::Relu2 ? kQ8Relu2 : (epilogue == TextEpilogue::Add ? kQ8Add : kQ8Bf16));
       graph.add(table[rows - 1], {x, m.values, m.scales, out}, TextProjectionParams{m.inputs, m.outputs, rows},
                 {(m.outputs + 7u) / 8u, 1, 1}, {128, 1, 1});
-    } else if (!floatOutput && rows >= 5 && rows <= 8 && m.outputs >= 3072 && m.outputs % 32 == 0 &&
-               m.inputs % 64 == 0 && x.sizeBytes() >= uint64_t{8} * m.inputs * 2) {
-      const char *name = epilogue == TextEpilogue::Relu2
-                             ? "text_project_q8_m8_relu2"
-                             : (epilogue == TextEpilogue::Add ? "text_project_q8_m8_add" : "text_project_q8_m8");
-      graph.add(name, {x, m.values, m.scales, out}, TextProjectionParams{m.inputs, m.outputs, rows},
-                {m.outputs / 32u, 1, 1}, {64, 1, 1});
     } else if (rows <= 8) {
+      // Keep rows 5..8 (prompt lookup / DFlash2 verify) on the exact FP32
+      // scalar Q8 path so greedy decode stays bit-identical to rows 1..4.
       static constexpr const char *kQ8Bf16[4] = {"text_project_q8_r5", "text_project_q8_r6", "text_project_q8_r7",
                                                  "text_project_q8_r8"};
       static constexpr const char *kQ8F32[4] = {"text_project_q8_f32_r5", "text_project_q8_f32_r6",
@@ -213,12 +208,9 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
                                                                       : (epilogue == TextEpilogue::Add ? kDualAdd : kDualBf16));
     graph.add(table[rows - 1], {x, m.values, out}, TextProjectionParams{m.inputs, m.outputs, rows},
               {(m.outputs + 7) / 8, 1, 1}, {128, 1, 1});
-  } else if (rows == 8 && !floatOutput && epilogue == TextEpilogue::None && m.outputs >= 8192 &&
-             m.outputs % 64 == 0 && m.inputs % 128 == 0 &&
-             x.sizeBytes() >= uint64_t{8} * m.inputs * 2) {
-    graph.add("text_project_bf16_mpp8", {x, m.values, out}, TextProjectionParams{m.inputs, m.outputs, rows},
-              {m.outputs / 64, 1, 1}, {256, 1, 1});
   } else if (rows <= 8 && m.inputs % 8 == 0) {
+    // Keep rows 5..8 on the exact scalar BF16 path so 8-row verify stays
+    // bit-identical to single-row and 4-row decode.
     static constexpr const char *kSingleBf16[4] = {"text_project_bf16_r5", "text_project_bf16_r6",
                                                    "text_project_bf16_r7", "text_project_bf16_r8"};
     static constexpr const char *kSingleRelu2[4] = {"text_project_bf16_relu2_r5", "text_project_bf16_relu2_r6",
@@ -320,6 +312,31 @@ void HybridText::embed(CommandGraph &graph, const MetalBuffer &tokens, const Met
   requireBytes(tokens, uint64_t{rows} * 4, "token IDs");
   requireBytes(table, uint64_t{262144} * config_.dim * 2, "token table");
   graph.add("wide_embed", {tokens, table, streams}, config_.dim, {config_.dim / 256, rows, 1});
+}
+
+void HybridText::embed(CommandGraph &graph, const MetalBuffer &tokens, const TextMatrix &table, uint32_t rows) const {
+  if (!table.isQ8()) {
+    embed(graph, tokens, table.values, rows);
+    return;
+  }
+  if (!rows || rows > capacity_) throw std::invalid_argument("invalid embedding rows");
+  requireBytes(tokens, uint64_t{rows} * 4, "token IDs");
+  requireBytes(table.values, uint64_t{262144} * config_.dim, "Q8 token table codes");
+  requireBytes(table.scales, uint64_t{262144} * (config_.dim / 32u) * 2, "Q8 token table scales");
+  graph.add(table.fp16Scales ? "wide_embed_q8_f16" : "wide_embed_q8", {tokens, table.values, table.scales, streams},
+            config_.dim, {config_.dim / 256, rows, 1});
+}
+
+void HybridText::embedRowsQ8(CommandGraph &graph, const MetalBuffer &tokens, const TextMatrix &table,
+                             const MetalBuffer &out, uint32_t rows) const {
+  if (!rows) throw std::invalid_argument("invalid embedding rows");
+  if (!table.isQ8()) throw std::invalid_argument("expected Q8 embedding table");
+  requireBytes(tokens, uint64_t{rows} * 4, "token IDs");
+  requireBytes(table.values, uint64_t{262144} * config_.dim, "Q8 token table codes");
+  requireBytes(table.scales, uint64_t{262144} * (config_.dim / 32u) * 2, "Q8 token table scales");
+  requireBytes(out, uint64_t{rows} * config_.dim * 2, "BF16 embedding rows");
+  graph.add(table.fp16Scales ? "embed_rows_q8_f16" : "embed_rows_q8", {tokens, table.values, table.scales, out},
+            config_.dim, {config_.dim / 256, rows, 1});
 }
 
 void HybridText::read(CommandGraph &graph, const WideReader &r, const MetalBuffer &out, uint32_t rows) const {
@@ -533,12 +550,12 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
   const uint32_t indexWidth = indexHeads * SPARSE_INDEX_WIDTH;
   const bool h8 = indexHeads == 8;
   const uint32_t headGroups = config_.sparseQueryHeads / 16u;
-  const bool fp8Kv = pass == SparsePass::Target;
+  const bool fp8Kv = static_cast<bool>(cache.keyScales);
   // Predictor KV at logical position k = i - 1 depends on token i, so storing
   // it at physical slot k + 1 = i keeps every token's target and predictor KV
   // on the same KvCache page and prevents continuations from mutating shared
   // prefix pages.
-  const uint32_t slotBias = fp8Kv ? 0u : 1u;
+  const uint32_t slotBias = (pass == SparsePass::Target) ? 0u : 1u;
   auto rowView = [&](const MetalBuffer &b, uint32_t rowOff, uint32_t count, uint32_t rowBytes) {
     return backend_.view(b, uint64_t{rowOff} * rowBytes, uint64_t{count} * rowBytes);
   };
@@ -777,16 +794,31 @@ void HybridText::predict(CommandGraph &graph, const PredictionWeights &w, const 
 void HybridText::predict(CommandGraph &graph, const PredictionWeights &w, const SparseHistory &cache,
                          const MetalBuffer &ids, const MetalBuffer &embedding, const MetalBuffer &hidden,
                          std::span<const AttentionLane> lanes, bool cacheOnly) const {
+  predict(graph, w, cache, ids, TextMatrix{embedding, 262144u, config_.dim, {}}, hidden, lanes, cacheOnly);
+}
+
+void HybridText::predict(CommandGraph &graph, const PredictionWeights &w, const SparseHistory &cache,
+                         const MetalBuffer &ids, const TextMatrix &embedding, const MetalBuffer &hidden,
+                         std::span<const AttentionLane> lanes, bool cacheOnly) const {
   uint32_t rows = 0;
   for (const auto &lane : lanes) rows += lane.rows;
   if (!rows || rows > capacity_) throw std::invalid_argument("invalid prediction range");
   requireBytes(ids, uint64_t{rows} * 4, "prediction tokens");
   requireBytes(hidden, uint64_t{rows} * config_.dim * 2, "prediction hidden rows");
-  requireBytes(embedding, uint64_t{262144} * config_.dim * 2, "prediction embeddings");
   for (const auto &weight : {w.normE, w.normH, w.attentionNorm, w.ffnNorm, w.outputNorm})
     requireBytes(weight, config_.dim * 2, "prediction norm");
   if (config_.mtpShortcutMoe) requireBytes(w.shortcutNorm, config_.dim * 2, "prediction shortcut norm");
-  graph.add("prediction_pair", {ids, embedding, hidden, w.normE, w.normH, expanded_}, config_.dim, {2, rows, 1});
+  if (embedding.isQ8()) {
+    requireBytes(embedding.values, uint64_t{262144} * config_.dim, "Q8 prediction embeddings codes");
+    requireBytes(embedding.scales, uint64_t{262144} * (config_.dim / 32u) * 2, "Q8 prediction embeddings scales");
+    graph.add(embedding.fp16Scales ? "prediction_pair_q8_f16" : "prediction_pair_q8",
+              {ids, embedding.values, embedding.scales, hidden, w.normE, w.normH, expanded_}, config_.dim,
+              {2, rows, 1});
+  } else {
+    requireBytes(embedding.values, uint64_t{262144} * config_.dim * 2, "prediction embeddings");
+    graph.add("prediction_pair", {ids, embedding.values, hidden, w.normE, w.normH, expanded_}, config_.dim,
+              {2, rows, 1});
+  }
   project(graph, w.projection, expanded_, prediction, rows);
   auto norm = [&](MetalBuffer weight, MetalBuffer out) {
     graph.add("prediction_norm", {prediction, std::move(weight), std::move(out)}, config_.dim, {rows, 1, 1});

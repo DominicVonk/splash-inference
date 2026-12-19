@@ -27,12 +27,12 @@ public:
     return NemoChonk::totalExpertMemoryBytes(directory);
   }
   static uint64_t nonExpertBytes(const std::filesystem::path &directory, uint32_t context, uint32_t lanes = 1,
-                                 bool quantizeTrunk = false, bool externalDraft = false) {
-    return NemoChonk::nonExpertBytes(directory, context, lanes, quantizeTrunk, externalDraft);
+                                 bool quantizeTrunk = false, bool externalDraft = false, bool vision = false) {
+    return NemoChonk::nonExpertBytes(directory, context, lanes, quantizeTrunk, externalDraft, vision);
   }
   static uint64_t requiredBytes(const std::filesystem::path &directory, uint32_t context, uint32_t lanes = 1,
                                 bool quantizeTrunk = false, uint64_t expertMemoryBytes = 0,
-                                bool externalDraft = false);
+                                bool externalDraft = false, bool vision = false);
   ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
                   uint32_t imagePatches, uint32_t lanes = 1, bool quantizeTrunk = false,
                   NemoExpertStreaming expertStreaming = {},

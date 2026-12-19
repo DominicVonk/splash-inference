@@ -338,8 +338,10 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   const std::optional<std::filesystem::path> draftDir =
       std::filesystem::is_directory(draftPath) ? std::optional{draftPath} : std::nullopt;
   const bool externalDraft = draftDir.has_value();
+  const bool hasVision = core.maxImagePatches != 0;
   ResidentModel::ExpertStreaming expertStreaming{};
-  const uint64_t residentBytes = ResidentModel::requiredBytes(targetDir, context, lanes, q8Trunk, 0, externalDraft);
+  const uint64_t residentBytes =
+      ResidentModel::requiredBytes(targetDir, context, lanes, q8Trunk, 0, externalDraft, hasVision);
   const uint64_t minExperts = ResidentModel::minimumExpertMemoryBytes(targetDir);
   const uint64_t allExperts = ResidentModel::totalExpertMemoryBytes(targetDir);
   const uint64_t charged = governor.snapshot().chargedBytes;
@@ -357,7 +359,8 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
       break;
     case StreamedSetting::Mode::Auto:
       if (residentBytes > budget) {
-        const uint64_t nonExpert = ResidentModel::nonExpertBytes(targetDir, context, lanes, q8Trunk, externalDraft);
+        const uint64_t nonExpert =
+            ResidentModel::nonExpertBytes(targetDir, context, lanes, q8Trunk, externalDraft, hasVision);
         if (budget < nonExpert + minExperts)
           throw UsageError("resident target needs at least " + std::to_string((nonExpert + minExperts) >> 20) +
                            " MiB with streamed experts (budget " + std::to_string(budget >> 20) + " MiB)");
@@ -376,7 +379,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
                                 minExperts, expertStreaming.memoryBytes))
             : 0;
     const auto bytes =
-        ResidentModel::requiredBytes(targetDir, context, lanes, q8Trunk, startupExpertBytes, externalDraft);
+        ResidentModel::requiredBytes(targetDir, context, lanes, q8Trunk, startupExpertBytes, externalDraft, hasVision);
     const auto result = admit(bytes, [&] {
       target = std::make_unique<ResidentModel>(backend, targetDir, context, core.maxImagePatches, lanes, quantizeTrunk,
                                                expertStreaming, draftDir);

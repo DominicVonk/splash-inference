@@ -1209,7 +1209,7 @@ void multiRequestKernels(MetalBackend &backend) {
         }
       }
     }
-    // Test Q8 m8 tile path (outputs >= 3072, rows in [5..8]) for none, Relu2, and Add epilogues
+    // Test Q8 rows 5..8 path (outputs >= 3072) for none, Relu2, and Add epilogues plus bit-exact row-0 parity
     {
       constexpr uint32_t m8Out = 3072u;
       const auto m8Codes = sharedBuffer(backend, m8Out * in);
@@ -1275,6 +1275,54 @@ void multiRequestKernels(MetalBackend &backend) {
             const float tolR = 0.02F * std::max(1.0F, std::abs(rel));
             require(std::abs(widenBfloat16(py[row * m8Out + o]) - rel) <= tolR, "Q8 m8 Relu2 diverged");
           }
+        }
+      }
+      // Verify bit-for-bit row-0 parity across rows = 1..8 (single-row decode,
+      // 4-row MTP, and 5..8-row prompt lookup / DFlash2) for both Q8 and BF16.
+      std::vector<uint16_t> q8RefNone(m8Out), q8RefAdd(m8Out), q8RefRelu2(m8Out), q8AddSeed(8u * m8Out);
+      for (uint32_t i = 0; i < 8u * m8Out; ++i) q8AddSeed[i] = roundBfloat16(0.25F * float(int(i % 7u) - 3));
+      for (uint32_t r : {1u, 4u, 5u, 6u, 7u, 8u}) {
+        std::memcpy(bits(aM8), q8AddSeed.data(), r * m8Out * 2u);
+        CommandGraph g1;
+        ht.project(g1, q8M8, x, yM8, r);
+        ht.project(g1, q8M8, x, aM8, r, false, splash::ops::TextEpilogue::Add);
+        static_cast<void>(backend.submitCommandAsync(g1.dispatches()).wait());
+        if (r == 1u) {
+          std::memcpy(q8RefNone.data(), bits(yM8), m8Out * 2u);
+          std::memcpy(q8RefAdd.data(), bits(aM8), m8Out * 2u);
+        } else {
+          require(std::memcmp(q8RefNone.data(), bits(yM8), m8Out * 2u) == 0, "Q8 row-0 parity broke across rows 1..8");
+          require(std::memcmp(q8RefAdd.data(), bits(aM8), m8Out * 2u) == 0,
+                  "Q8 Add row-0 parity broke across rows 1..8");
+        }
+        CommandGraph g2;
+        ht.project(g2, q8M8, x, yM8, r, false, splash::ops::TextEpilogue::Relu2);
+        static_cast<void>(backend.submitCommandAsync(g2.dispatches()).wait());
+        if (r == 1u) {
+          std::memcpy(q8RefRelu2.data(), bits(yM8), m8Out * 2u);
+        } else {
+          require(std::memcmp(q8RefRelu2.data(), bits(yM8), m8Out * 2u) == 0,
+                  "Q8 Relu2 row-0 parity broke across rows 1..8");
+        }
+      }
+      constexpr uint32_t bfIn = 256u, bfOut = 8192u;
+      const auto bfX = sharedBuffer(backend, 8u * bfIn * 2u);
+      const auto bfW = sharedBuffer(backend, bfOut * bfIn * 2u);
+      const auto bfY = sharedBuffer(backend, 8u * bfOut * 2u);
+      for (uint32_t i = 0; i < 8u * bfIn; ++i) bits(bfX)[i] = roundBfloat16(float(int((i * 19u) % 29u) - 14) / 11.0F);
+      for (uint32_t i = 0; i < bfOut * bfIn; ++i)
+        bits(bfW)[i] = roundBfloat16(float(int((i * 31u + (i / bfIn) * 7u) % 23u) - 11) / 37.0F);
+      const splash::ops::TextMatrix bfMat{bfW, bfOut, bfIn};
+      std::vector<uint16_t> bfRef(bfOut);
+      for (uint32_t r : {1u, 4u, 7u, 8u}) {
+        CommandGraph gb;
+        ht.project(gb, bfMat, bfX, bfY, r);
+        static_cast<void>(backend.submitCommandAsync(gb.dispatches()).wait());
+        if (r == 1u) {
+          std::memcpy(bfRef.data(), bits(bfY), bfOut * 2u);
+        } else {
+          require(std::memcmp(bfRef.data(), bits(bfY), bfOut * 2u) == 0,
+                  "BF16 row-0 parity broke across rows 1..8");
         }
       }
     }
@@ -1950,10 +1998,13 @@ void verifyMixedBatch(MetalBackend &backend, const std::filesystem::path &direct
   NemoChonk::DraftOptions masked{};
   masked.allowMask = TEXT_ALLOW_MASKED;
   for (uint32_t extent : {1u, NemoChonk::firstTextToken, NemoChonk::vocabulary + 1}) {
-    masked.lateDraftRows = extent;
-    NemoChonk::LaneSubmit invalid{0, token, true, first, NemoChonk::predictionDepth, masked};
-    rejects([&] { static_cast<void>(model.submitBatch({&invalid, 1}, {}, NemoChonk::Phase::Decode).wait()); },
-            "draft vocabulary", "unsafe draft vocabulary accepted");
+    for (bool late : {false, true}) {
+      masked.lateDraftRows = late ? extent : 0;
+      masked.draftRows = late ? 0 : extent;
+      NemoChonk::LaneSubmit invalid{0, token, true, first, NemoChonk::predictionDepth, masked};
+      rejects([&] { static_cast<void>(model.submitBatch({&invalid, 1}, {}, NemoChonk::Phase::Decode).wait()); },
+              "draft vocabulary", "unsafe draft vocabulary accepted");
+    }
   }
 
   // The anchor and first proposal have identical inputs with either draft
@@ -1976,6 +2027,66 @@ void verifyMixedBatch(MetalBackend &backend, const std::filesystem::path &direct
   };
   const auto full = checkDraft(false);
   require(checkDraft(true) == full, "late draft search changed the verified prefix");
+
+  // Reuse a full proposal buffer for a shorter sampled head. Both the
+  // argmax and the probability normalizer must ignore its previous tail.
+  for (uint32_t extent : {NemoChonk::vocabulary, 32768u, NemoChonk::firstTextToken + 1}) {
+    model.reset(true);
+    static_cast<void>(model.append(token));
+    NemoChonk::DraftOptions options{};
+    options.allowMask = TEXT_ALLOW_MASKED;
+    options.invTemperature = 1.0f;
+    options.draftRows = extent;
+    NemoChonk::LaneSubmit request{0, token, true, first, NemoChonk::predictionDepth, options};
+    static_cast<void>(model.submitBatch({&request, 1}, {}, NemoChonk::Phase::Decode).wait());
+    for (uint32_t j = 0; j < NemoChonk::predictionDepth; ++j) {
+      require(model.verifiedLogits(j).size() == NemoChonk::vocabulary, "target vocabulary truncated");
+      const auto q = model.draftLogits(j);
+      require(q.size() == extent && model.proposal(j) >= NemoChonk::firstTextToken && model.proposal(j) < extent,
+              "proposal outside sampled vocabulary");
+      const auto text = q.subspan(NemoChonk::firstTextToken);
+      const float best = std::ranges::max(text);
+      double sum = 0;
+      for (float value : text)
+        if (value >= best - 18.5f) sum += std::exp(double(value) - best);
+      const auto filtered = model.draftFiltered(j);
+      require(filtered && filtered->maxVal == best && std::abs(filtered->sumExp - sum) < 1e-4 * sum,
+              "incorrect compact draft normalization");
+    }
+    model.commit(0);
+  }
+
+  // Cached KV pages must survive idle weight release and restore intact so
+  // prefix-cache hits produce identical next-token logits afterward.
+  {
+    const std::array<uint32_t, 5> prefix{1u, 3u, 2048u, 2049u, 2050u};
+    const std::array<uint32_t, 1> cont{2051u};
+    model.reset(true, 0);
+    static_cast<void>(model.append(prefix));
+    std::vector<uint8_t> snap(model.snapshotBytes());
+    model.captureState(0, snap);
+    const NemoChonk::LaneSubmit probe{0, cont, true, first};
+    static_cast<void>(model.submitBatch({&probe, 1}, {}, NemoChonk::Phase::Decode).wait());
+    model.finishStep(0, true);
+    const std::vector<float> expected(model.logits(0).begin(), model.logits(0).end());
+
+    model.weightMemory().release();
+    require(model.weightMemory().released(), "weight memory did not release");
+    model.copyPage(first[0], second[0]);
+    while (!model.weightMemory().restore(splash::metal::admittedWithin)) {
+      while (model.weightMemory().writing()) std::this_thread::yield();
+    }
+    require(!model.weightMemory().released(), "weight memory did not restore");
+
+    model.reset(true, 1);
+    model.restoreState(1, static_cast<uint32_t>(prefix.size()), snap, true);
+    const NemoChonk::LaneSubmit replay{1, cont, true, second};
+    static_cast<void>(model.submitBatch({&replay, 1}, {}, NemoChonk::Phase::Decode).wait());
+    model.finishStep(1, true);
+    const auto actual = model.logits(1);
+    for (size_t i = 0; i < expected.size(); ++i)
+      require(actual[i] == expected[i], "prefix KV was corrupted across idle weight release");
+  }
 }
 
 // Lane 0 needs a two-token close while lane 1 can still draft.

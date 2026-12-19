@@ -29,7 +29,8 @@ struct NemoDraftOptions final {
   uint64_t seed = 0;
   float filterCutoffOffset = 0.0f;
   bool gpuFilterLogits = false;
-  uint32_t lateDraftRows = 0; // Zero keeps the full draft vocabulary.
+  uint32_t lateDraftRows = 0; // Greedy proposals after the first one.
+  uint32_t draftRows = 0; // Single-sequence MTP only. Zero keeps the full head.
 };
 
 struct NemoFilteredLogits final {
@@ -88,10 +89,10 @@ public:
   static uint64_t minimumExpertMemoryBytes(const std::filesystem::path &directory);
   static uint64_t totalExpertMemoryBytes(const std::filesystem::path &directory);
   static uint64_t nonExpertBytes(const std::filesystem::path &directory, uint32_t context, uint32_t lanes = 1,
-                                 bool quantizeTrunk = false, bool externalDraft = false);
+                                 bool quantizeTrunk = false, bool externalDraft = false, bool vision = false);
   static uint64_t requiredBytes(const std::filesystem::path &directory, uint32_t context, uint32_t lanes = 1,
                                 bool quantizeTrunk = false, uint64_t expertMemoryBytes = 0,
-                                bool externalDraft = false);
+                                bool externalDraft = false, bool vision = false);
   NemoChonk(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context, uint32_t chunk,
             uint32_t imagePatches = 0, uint32_t lanes = 1, bool quantizeTrunk = false,
             NemoExpertStreaming expertStreaming = {},
