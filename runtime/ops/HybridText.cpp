@@ -117,6 +117,10 @@ HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t con
   const uint64_t mqaSlots = uint64_t{std::min<uint32_t>(rows, 16u)} * SPARSE_MQA_MAX_SPLITS;
   mqaPartials_ = bytes(mqaSlots * config_.sparseQueryHeads * SPARSE_MQA_WIDTH * 4);
   mqaMeta_ = bytes(mqaSlots * config_.sparseQueryHeads * 8);
+  proxyXHalf_ = bytes(uint64_t{8} * config_.dim * 2);
+  proxyXBias_ = bytes(uint64_t{8} * (config_.dim / 32u) * 4);
+  proxyCandVal_ = bytes(uint64_t{8} * TEXT_PROXY_TILES * 4 * 4);
+  proxyCandRow_ = bytes(uint64_t{8} * TEXT_PROXY_TILES * 4 * 4);
 }
 
 void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBuffer &x, const MetalBuffer &out,
@@ -420,6 +424,12 @@ void HybridText::routedPrepare(CommandGraph &graph, const LatentWeights &w, uint
     project(graph, w.down, in, latent_, rows);
   }
   const uint32_t biasMode = config_.routerBiasInLogits ? 1u : 0u;
+  if (rows >= 2 && rows <= 16) {
+    graph.add("latent_routes_group", {logits_, w.bias, routes_, scales_, grouped_, tileDescs_},
+              LatentRoutesGroupParams{rows, 4u, config_.latentHidden / 16u, config_.latentWidth / 16u, biasMode},
+              {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
+    return;
+  }
   graph.add("latent_routes", {logits_, w.bias, routes_, scales_}, biasMode, {rows, 1, 1}, {32, 1, 1});
   const uint32_t count = rows * LATENT_ROUTES;
   struct GroupParams {
@@ -907,6 +917,75 @@ void HybridText::proposeBatch(CommandGraph &graph, const DraftHeadMatrix &head, 
             {prediction, head.codes, head.scales, values, indices, writeLogits ? draftLogits : values, rowParams}, p,
             {groups, 1, 1});
   graph.add("prediction_argmax_pairs", {values, indices, idsOut}, TextArgmaxReduceParams{groups, rows}, {1, rows, 1});
+}
+
+void HybridText::packProxyRows(CommandGraph &graph, const TextMatrix &head, const ProxyDraftHead &proxy,
+                               const MetalBuffer &pairs, uint32_t count, bool sequential, uint32_t baseRow) const {
+  if (!count || head.inputs != config_.dim || head.inputs > WIDE_WIDTH_FLASH || head.inputs % 64u != 0 ||
+      !proxy.capacityRows || proxy.capacityRows % TEXT_PROXY_TILE_ROWS != 0)
+    throw std::invalid_argument("invalid proxy draft pack");
+  if (sequential && (uint64_t{baseRow} + count > proxy.capacityRows || uint64_t{baseRow} + count > head.outputs))
+    throw std::invalid_argument("proxy sequential pack out of range");
+  if (!sequential) requireBytes(pairs, uint64_t{count} * 8u, "proxy pack pairs");
+  else if (!pairs) throw std::invalid_argument("missing proxy pack pairs buffer");
+  const uint32_t blocks = head.inputs / 32u;
+  const uint64_t gps = head.inputs / 64u;
+  const uint32_t tgThreads = ((blocks + 31u) / 32u) * 32u;
+  const uint64_t tiles = proxy.capacityRows / TEXT_PROXY_TILE_ROWS;
+  requireBytes(proxy.codes, tiles * gps * TEXT_PROXY_TILE_ROWS * 16u, "proxy draft codes");
+  requireBytes(proxy.scales, tiles * gps * TEXT_PROXY_TILE_ROWS * 4u, "proxy draft scales");
+  requireBytes(proxy.dv2v, uint64_t{proxy.capacityRows} * 4u, "proxy draft vocab");
+  const TextProxyPackParams p{head.inputs, count, sequential ? 1u : 0u, baseRow};
+  if (head.isQ8()) {
+    if (head.fp16Scales) throw std::invalid_argument("proxy draft head requires BF16 Q8 scales");
+    requireBytes(head.values, uint64_t{head.inputs} * head.outputs, "Q8 proxy source codes");
+    requireBytes(head.scales, uint64_t{blocks} * head.outputs * 2u, "Q8 proxy source scales");
+    graph.add("text_proxy_pack_rows_q8", {head.values, head.scales, pairs, proxy.codes, proxy.scales, proxy.dv2v}, p,
+              {count, 1, 1}, {tgThreads, 1, 1});
+  } else {
+    requireBytes(head.values, uint64_t{head.inputs} * head.outputs * 2u, "BF16 proxy source weights");
+    graph.add("text_proxy_pack_rows_bf16", {head.values, pairs, proxy.codes, proxy.scales, proxy.dv2v}, p,
+              {count, 1, 1}, {tgThreads, 1, 1});
+  }
+}
+
+void HybridText::proposeProxy(CommandGraph &graph, const TextMatrix &head, const ProxyDraftHead &proxy,
+                              const MetalBuffer &in, const MetalBuffer &rowParams, const MetalBuffer &idsOut,
+                              const MetalBuffer &sampleDist, uint32_t rows) const {
+  if (!rows || rows > 8 || head.inputs != config_.dim || head.inputs > WIDE_WIDTH_FLASH || head.inputs % 64u != 0 ||
+      !proxy.activeRows || proxy.activeRows > proxy.capacityRows || proxy.capacityRows > TEXT_PROXY_TOTAL_ROWS ||
+      proxy.capacityRows % TEXT_PROXY_TILE_ROWS != 0)
+    throw std::invalid_argument("invalid proxy draft proposal");
+  const uint32_t blocks = head.inputs / 32u;
+  const uint64_t gps = head.inputs / 64u;
+  const uint32_t tgThreads = ((blocks + 31u) / 32u) * 32u;
+  const uint32_t nTiles = (proxy.activeRows + TEXT_PROXY_TILE_ROWS - 1u) / TEXT_PROXY_TILE_ROWS;
+  const uint64_t capTiles = proxy.capacityRows / TEXT_PROXY_TILE_ROWS;
+  requireBytes(in, uint64_t{rows} * head.inputs * 2u, "proxy input");
+  requireBytes(rowParams, uint64_t{rows} * sizeof(TextDraftRowParams), "proxy row params");
+  requireBytes(idsOut, uint64_t{rows} * 4u, "proxy ids out");
+  requireBytes(sampleDist, uint64_t{rows} * sizeof(TextProxySampleDist), "proxy sample dist");
+  requireBytes(proxy.codes, capTiles * gps * TEXT_PROXY_TILE_ROWS * 16u, "proxy draft codes");
+  requireBytes(proxy.scales, capTiles * gps * TEXT_PROXY_TILE_ROWS * 4u, "proxy draft scales");
+  requireBytes(proxy.dv2v, uint64_t{proxy.capacityRows} * 4u, "proxy draft vocab");
+  graph.add("text_proxy_prep_x", {in, proxyXHalf_, proxyXBias_}, head.inputs, {1, rows, 1}, {tgThreads, 1, 1});
+  graph.add("text_proxy_score",
+            {proxyXHalf_, proxyXBias_, proxy.codes, proxy.scales, proxy.dv2v, rowParams, proxyCandVal_, proxyCandRow_},
+            TextProxyScoreParams{head.inputs, head.outputs, nTiles, rows}, {nTiles, 1, 1}, {128, 1, 1});
+  const TextProxyRescoreParams rp{head.inputs, head.outputs, nTiles * 4u, rows};
+  if (head.isQ8()) {
+    if (head.fp16Scales) throw std::invalid_argument("proxy draft head requires BF16 Q8 scales");
+    requireBytes(head.values, uint64_t{head.inputs} * head.outputs, "Q8 proxy rescore codes");
+    requireBytes(head.scales, uint64_t{blocks} * head.outputs * 2u, "Q8 proxy rescore scales");
+    graph.add("text_proxy_rescore_q8",
+              {in, head.values, head.scales, proxy.dv2v, proxyCandVal_, proxyCandRow_, rowParams, idsOut, sampleDist},
+              rp, {1, rows, 1}, {512, 1, 1});
+  } else {
+    requireBytes(head.values, uint64_t{head.inputs} * head.outputs * 2u, "BF16 proxy rescore weights");
+    graph.add("text_proxy_rescore_bf16",
+              {in, head.values, proxy.dv2v, proxyCandVal_, proxyCandRow_, rowParams, idsOut, sampleDist}, rp,
+              {1, rows, 1}, {512, 1, 1});
+  }
 }
 
 void HybridText::projectArgmax(CommandGraph &graph, const TextMatrix &head, const MetalBuffer &in,
