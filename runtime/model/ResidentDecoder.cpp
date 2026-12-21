@@ -177,6 +177,10 @@ struct ResidentDecoder::Sequence final {
   double mtpAcceptEma = 0.70;
   double dflashAccNum = 3.5;
   double dflashAccDen = 5.0;
+  // How often this lane's first draft row is accepted, decayed: accepted over
+  // tested (RowCosts::conditional prices its deeper rows).
+  double firstAccepted = 0.0;
+  double firstTested = 0.0;
   uint32_t draftCooldown = 0;
   LookupIndex lookup;
   std::vector<uint32_t> mask, scoreTokens;
@@ -266,6 +270,8 @@ struct ResidentDecoder::Sequence final {
       dflashAccDen = decay * dflashAccDen + double(denom);
       return;
     }
+    firstAccepted = 0.85 * firstAccepted + (accepted ? 1.0 : 0.0);
+    firstTested = 0.85 * firstTested + 1.0;
     const double observed = double(accepted) / double(denom);
     mtpAcceptEma = 0.85 * mtpAcceptEma + 0.15 * observed;
   }
@@ -548,7 +554,10 @@ ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesy
              prefillGroupChunks(context, expertStreaming.memoryBytes != 0)),
       laneOwner_(lanes) {
   telemetry_.visionArenaBytes = model_.visionArenaBytes();
-  if (model_.hasPredictor() && !model_.hasExternalDraft()) costLine_.emplace(lanes_, kStepClasses);
+  if (model_.hasPredictor() && !model_.hasExternalDraft()) {
+    costLine_.emplace(lanes_, kStepClasses);
+    rowCosts_.emplace(lanes_);
+  }
 }
 
 ResidentDecoder::~ResidentDecoder() = default;
@@ -866,13 +875,17 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
   active.reserve(continuing.size());
   lookupBuffers.reserve(continuing.size());
   const bool externalDraft = model_.hasExternalDraft();
-  // The built-in predictor's depth for each lane from the measured cost of a
-  // cycle's rows (CostLine): a lane drafts the rows whose chance of
-  // acceptance, its acceptance rate to the row's depth, passes the line's
-  // floor, the line's cost of a row at the lanes' latest tokens per ms.
+  // The built-in predictor's depth for each lane. An unconstrained cycle takes
+  // the rows with the most expected tokens per ms by the measured cost of a
+  // cycle at its lanes and rows (RowCosts; the cost line prices row counts it
+  // has not sampled), a lane's first draft row by its own acceptance rate and
+  // each deeper row by the rate every lane sees at that depth. A constrained
+  // cycle drafts the rows whose chance, the lane's rate to the row's depth,
+  // passes the line's floor (CostLine).
   std::vector<uint32_t> costDepth(continuing.size(), 0);
   bool constrainedCycle = false;
   if (costLine_ && !continuing.empty()) {
+    for (const auto &c : continuing) constrainedCycle = constrainedCycle || sequences_.at(c.requestId)->constrained;
     std::vector<std::array<float, NemoChonk::predictionDepth>> laneChances(continuing.size());
     std::vector<std::span<const float>> chances(continuing.size());
     std::vector<uint32_t> holds(continuing.size());
@@ -880,7 +893,6 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
       const auto &c = continuing[i];
       const auto &s = *sequences_.at(c.requestId);
       const auto &item = items[c.itemIndex];
-      constrainedCycle = constrainedCycle || s.constrained;
       const uint32_t usedNow = model_.length(c.lane);
       const uint32_t pageCap =
           std::min<uint32_t>(static_cast<uint32_t>(item.pageTable.size()) * kv::kPageTokens, model_.context());
@@ -891,17 +903,30 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
       const float rate = static_cast<float>(std::clamp(s.mtpAcceptEma, 0.05, 0.95));
       float chance = 1.0F;
       for (uint32_t d = 0; d < depth; ++d) {
-        chance *= rate;
+        if (constrainedCycle) {
+          chance *= rate;
+        } else {
+          // The lane's first row by its own rate (the pooled one as its prior),
+          // each deeper row by the rows' pooled rate at that position.
+          const double rowRate = d ? rowCosts_->conditional(d + 1)
+                                   : (s.firstAccepted + 2.0 * rowCosts_->conditional(1)) / (s.firstTested + 2.0);
+          chance *= static_cast<float>(std::clamp(rowRate, 0.05, 0.95));
+        }
         laneChances[i][d] = chance;
       }
       chances[i] = std::span<const float>(laneChances[i].data(), depth);
       holds[i] = 1 + depth;
     }
-    const StepCosts::Choice choice = costLine_->choose(chances, holds, constrainedCycle);
-    for (size_t i = 0; i < continuing.size(); ++i)
-      costDepth[i] = choice.floor > 0.0F ? static_cast<uint32_t>(std::ranges::count_if(
-                                               chances[i], [&](float chance) { return chance >= choice.floor; }))
-                                         : static_cast<uint32_t>(chances[i].size());
+    if (!constrainedCycle) {
+      costDepth = rowCosts_->depths(chances, costLine_->line(static_cast<uint32_t>(continuing.size()), false),
+                                    plan.cycleBoundMilliseconds);
+    } else {
+      const StepCosts::Choice choice = costLine_->choose(chances, holds, constrainedCycle);
+      for (size_t i = 0; i < continuing.size(); ++i)
+        costDepth[i] = choice.floor > 0.0F ? static_cast<uint32_t>(std::ranges::count_if(
+                                                 chances[i], [&](float chance) { return chance >= choice.floor; }))
+                                           : static_cast<uint32_t>(chances[i].size());
+    }
   }
   for (size_t ci = 0; ci < continuing.size(); ++ci) {
     const auto &c = continuing[ci];
@@ -1082,8 +1107,10 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
             ++r.acceptedDraftTokens;
           }
         }
-        if (!e.isLookup && r.failure.empty() && !r.finished)
+        if (!e.isLookup && r.failure.empty() && !r.finished) {
           s.noteMtpAcceptance(verifyLimit, r.acceptedDraftTokens, e.isDFlash);
+          if (rowCosts_ && !e.isDFlash) rowCosts_->noteAcceptance(verifyLimit, r.acceptedDraftTokens);
+        }
         model_.commit(r.acceptedDraftTokens, e.lane, copyBonusLogits);
         cycleTokens += 1 + r.acceptedDraftTokens;
         cycleFailed = cycleFailed || !r.failure.empty();
@@ -1091,8 +1118,10 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
       const auto cycleLanes = static_cast<uint32_t>(active.size());
       const double cycleMilliseconds = awakeMilliseconds() - started;
       if (costLine_ && !cycleFailed && cycleRows >= cycleLanes && cycleRows <= cycleLanes * CostLine::kBlockRows &&
-          cycleTokens >= cycleLanes && cycleTokens <= cycleRows && cycleMilliseconds > 0.0)
+          cycleTokens >= cycleLanes && cycleTokens <= cycleRows && cycleMilliseconds > 0.0) {
         costLine_->observe(cycleLanes, constrainedCycle, cycleRows, cycleTokens, cycleMilliseconds);
+        if (!constrainedCycle) rowCosts_->observe(cycleLanes, cycleRows, cycleMilliseconds);
+      }
     };
   }
   return step;

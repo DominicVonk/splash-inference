@@ -221,10 +221,12 @@ Macs. On Macs whose budget holds the full checkpoint, `auto` keeps all experts
 resident. For unconstrained text generation (both greedy and sampled) the
 built-in predictor proposes up to three tokens through a 2-bit proxy of the LM
 head (with prompt-lookup copy drafting up to seven tokens via `LookupIndex` on
-strong matches). Each lane's depth follows the measured cost of a decode
-cycle's rows (`CostLine`): a lane drafts the tokens whose chance of acceptance
-is worth a row at the lanes' latest tokens per millisecond, at every lane
-count. Target verification retains the recurrent
+strong matches). Each cycle verifies the rows with the most expected tokens per
+millisecond, by the measured cost of a cycle at its lanes and rows (row counts
+not yet sampled priced by `CostLine`'s line), at every lane count: a lane's
+first draft row counts its own acceptance rate, deeper rows the rate all lanes
+see at that depth. While a prompt waits to prefill, a cycle stays within
+`--decode-gap`. Target verification retains the recurrent
 state of the accepted prefix (with lossless rejection sampling when
 `temperature > 0`). Grammar constraints, penalties and image prompts use
 target-only decoding.
