@@ -1,6 +1,7 @@
 #pragma once
 
 #include "metal/MetalBackend.hpp"
+#include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/LatentExperts.h"
 #include "model/ElasticPool.hpp"
 #include "model/ExpertStoreStats.hpp"
@@ -73,7 +74,8 @@ public:
   static constexpr uint32_t hiddenWidth = WIDE_WIDTH;
   static constexpr uint32_t vocabulary = 262144;
   static constexpr uint32_t maximumContext = 1048576;
-  static constexpr uint32_t maximumLanes = 8;
+  // The shared engine's batch width (ExecutionLimits::maximumBatchWidth).
+  static constexpr uint32_t maximumLanes = SPLASH_MAXIMUM_BATCH_WIDTH;
   static constexpr uint32_t predictionDepth = 3;
   static constexpr uint32_t firstTextToken = 1000;
   static constexpr uint32_t maxExternalProposals = 7;

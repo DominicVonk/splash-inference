@@ -117,6 +117,8 @@ struct HybridTextConfig final {
 // layer's residuals in place. The routed path's input survives the mixer.
 class HybridText final {
 public:
+  // Rows one proposeProxy call takes: the proxy head's scratch holds this many.
+  static constexpr uint32_t proxyRows = 8;
   HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t context, HybridTextConfig config = {});
   const HybridTextConfig &config() const noexcept { return config_; }
   [[nodiscard]] std::span<const metal::MetalBuffer> scratchBuffers() const noexcept { return scratch_; }

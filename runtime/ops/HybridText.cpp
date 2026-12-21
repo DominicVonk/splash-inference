@@ -1,6 +1,7 @@
 #include "ops/HybridText.hpp"
 
 #include "metal/abi/DenseLinear.h"
+#include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Gguf.h"
 #include "ops/BufferExtent.hpp"
 #include "ops/KernelCalibration.hpp"
@@ -114,10 +115,10 @@ HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t con
   const uint64_t mqaSlots = uint64_t{std::min<uint32_t>(rows, 16u)} * SPARSE_MQA_MAX_SPLITS;
   mqaPartials_ = bytes(mqaSlots * config_.sparseQueryHeads * SPARSE_MQA_WIDTH * 4);
   mqaMeta_ = bytes(mqaSlots * config_.sparseQueryHeads * 8);
-  proxyXHalf_ = bytes(uint64_t{8} * config_.dim * 2);
-  proxyXBias_ = bytes(uint64_t{8} * (config_.dim / 32u) * 4);
-  proxyCandVal_ = bytes(uint64_t{8} * TEXT_PROXY_TILES * 4 * 4);
-  proxyCandRow_ = bytes(uint64_t{8} * TEXT_PROXY_TILES * 4 * 4);
+  proxyXHalf_ = bytes(uint64_t{proxyRows} * config_.dim * 2);
+  proxyXBias_ = bytes(uint64_t{proxyRows} * (config_.dim / 32u) * 4);
+  proxyCandVal_ = bytes(uint64_t{proxyRows} * TEXT_PROXY_TILES * 4 * 4);
+  proxyCandRow_ = bytes(uint64_t{proxyRows} * TEXT_PROXY_TILES * 4 * 4);
 }
 
 void HybridText::initializeConstants() const noexcept {
@@ -963,7 +964,7 @@ void HybridText::packProxyRows(CommandGraph &graph, const TextMatrix &head, cons
 void HybridText::proposeProxy(CommandGraph &graph, const TextMatrix &head, const ProxyDraftHead &proxy,
                               const MetalBuffer &in, const MetalBuffer &rowParams, const MetalBuffer &idsOut,
                               const MetalBuffer &sampleDist, uint32_t rows) const {
-  if (!rows || rows > 8 || head.inputs != config_.dim || head.inputs > WIDE_WIDTH_FLASH || head.inputs % 64u != 0 ||
+  if (!rows || rows > proxyRows || head.inputs != config_.dim || head.inputs > WIDE_WIDTH_FLASH || head.inputs % 64u != 0 ||
       !proxy.activeRows || proxy.activeRows > proxy.capacityRows || proxy.capacityRows > TEXT_PROXY_TOTAL_ROWS ||
       proxy.capacityRows % TEXT_PROXY_TILE_ROWS != 0)
     throw std::invalid_argument("invalid proxy draft proposal");
@@ -1067,8 +1068,10 @@ void HybridText::filterLogits(CommandGraph &graph, const MetalBuffer &logits, co
 }
 void HybridText::packVerifyIds(CommandGraph &graph, const MetalBuffer &anchorIds, const MetalBuffer &draftIds,
                                const MetalBuffer &meta, const MetalBuffer &targetIds, uint32_t lanes) const {
-  if (!lanes || lanes > 8) throw std::invalid_argument("invalid verify pack lanes");
-  graph.add("pack_verify_ids", {anchorIds, draftIds, meta, targetIds}, lanes, {1, 1, 1}, {32, 1, 1});
+  // One thread a lane, in one threadgroup: the engine's widest batch fits.
+  if (!lanes || lanes > SPLASH_MAXIMUM_BATCH_WIDTH) throw std::invalid_argument("invalid verify pack lanes");
+  graph.add("pack_verify_ids", {anchorIds, draftIds, meta, targetIds}, lanes, {1, 1, 1},
+            {(lanes + 31u) / 32u * 32u, 1, 1});
 }
 
 void HybridText::packDFlashVerifyIds(CommandGraph &graph, const MetalBuffer &treeTokens, const MetalBuffer &treeSizes,

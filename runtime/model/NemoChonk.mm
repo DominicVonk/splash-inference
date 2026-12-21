@@ -3385,14 +3385,21 @@ struct NemoChonk::Impl final {
         }
         const uint32_t activeP = static_cast<uint32_t>(predLanes.size());
         auto inIds = backend.view(draftIds, uint64_t{j} * P * 4, uint64_t{activeP} * 4);
-        auto outIds = backend.view(draftIds, uint64_t{j + 1} * P * 4, uint64_t{activeP} * 4);
         text.predict(graph, weights.predictor, history.back(), inIds, weights.embedding,
                      j ? text.prediction : draftHidden, predLanes, false);
-        auto rpView = backend.view(draftRowParams, uint64_t{j} * numLanes * sizeof(TextDraftRowParams),
-                                   uint64_t{activeP} * sizeof(TextDraftRowParams));
-        auto distView = backend.view(proxySampleDist, uint64_t{j} * numLanes * sizeof(TextProxySampleDist),
-                                     uint64_t{activeP} * sizeof(TextProxySampleDist));
-        text.proposeProxy(graph, weights.output, proxyHead, text.prediction, rpView, outIds, distView, activeP);
+        // The proxy head's scratch holds HybridText::proxyRows rows: a wider
+        // batch proposes in consecutive groups (the encoder runs them in order).
+        for (uint32_t first = 0; first < activeP; first += ops::HybridText::proxyRows) {
+          const uint32_t count = std::min(ops::HybridText::proxyRows, activeP - first);
+          auto rpView = backend.view(draftRowParams, (uint64_t{j} * numLanes + first) * sizeof(TextDraftRowParams),
+                                     uint64_t{count} * sizeof(TextDraftRowParams));
+          auto distView = backend.view(proxySampleDist,
+                                       (uint64_t{j} * numLanes + first) * sizeof(TextProxySampleDist),
+                                       uint64_t{count} * sizeof(TextProxySampleDist));
+          auto outIds = backend.view(draftIds, (uint64_t{j + 1} * P + first) * 4, uint64_t{count} * 4);
+          auto rows = backend.view(text.prediction, uint64_t{first} * rowBytes, uint64_t{count} * rowBytes);
+          text.proposeProxy(graph, weights.output, proxyHead, rows, rpView, outIds, distView, count);
+        }
       }
       text.packVerifyIds(graph, anchorIds, draftIds, packVerifyMeta, targetIds, P);
     }
@@ -3442,14 +3449,18 @@ struct NemoChonk::Impl final {
             batch.size() > 1 &&
             std::ranges::all_of(batch, [&](const LaneSubmit &it) { return lanes[it.lane].batchRows <= 8; });
         if (canBatchDelta) {
-          std::array<ops::DeltaBatchLane, 8> deltaLanes{};
-          for (size_t i = 0; i < batch.size(); ++i) {
-            auto &L = lanes[batch[i].lane];
-            deltaLanes[i] = {&L.states.at(stateIndex), L.batchRowOffset, L.batchRows, L.pending != 0};
+          // The batch kernels take at most GDP_MAX_BATCH_LANES lanes: a wider
+          // batch runs as consecutive groups over the same rows.
+          for (size_t first = 0; first < batch.size(); first += GDP_MAX_BATCH_LANES) {
+            const size_t count = std::min<size_t>(GDP_MAX_BATCH_LANES, batch.size() - first);
+            std::array<ops::DeltaBatchLane, GDP_MAX_BATCH_LANES> deltaLanes{};
+            for (size_t i = 0; i < count; ++i) {
+              auto &L = lanes[batch[first + i].lane];
+              deltaLanes[i] = {&L.states.at(stateIndex), L.batchRowOffset, L.batchRows, L.pending != 0};
+            }
+            ops::DeltaProduct::addBatch(graph, d->weights, {deltaLanes.data(), count}, sliceDelta(0, totalRows),
+                                        totalRows, config.text.gdpHeads, config.decayLowerBound);
           }
-          ops::DeltaProduct::addBatch(graph, d->weights, {deltaLanes.data(), batch.size()},
-                                      sliceDelta(0, totalRows), totalRows, config.text.gdpHeads,
-                                      config.decayLowerBound);
         } else {
           for (const auto &item : batch) {
             auto &L = lanes[item.lane];
