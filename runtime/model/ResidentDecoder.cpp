@@ -6,6 +6,7 @@
 #include "metal/abi/SparseSelect.h"
 
 #include <algorithm>
+#include <bitset>
 #include <cmath>
 #include <deque>
 #include <numeric>
@@ -706,13 +707,15 @@ std::optional<std::string> ResidentDecoder::provideMask(uint64_t id, std::span<c
 std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan, std::span<const ModelBatchItem> items,
                                                            std::function<void()> completion) {
   if (items.empty() || items.size() > lanes_) throw std::logic_error("invalid resident batch width");
-  uint32_t seenLanes = 0;
+  // One bit a lane: a 32-bit mask wraps at lane 32 on arm64.
+  std::bitset<maximumLanes> seenLanes;
   for (const auto &item : items) {
     auto it = sequences_.find(item.requestId);
     if (it == sequences_.end() || !it->second->lane || laneOwner_[*it->second->lane] != item.requestId ||
-        (seenLanes & (1u << *it->second->lane)) || item.logicalPosition != model_.length(*it->second->lane))
+        *it->second->lane >= maximumLanes || seenLanes.test(*it->second->lane) ||
+        item.logicalPosition != model_.length(*it->second->lane))
       throw std::logic_error("unexpected target sequence position");
-    seenLanes |= 1u << *it->second->lane;
+    seenLanes.set(*it->second->lane);
   }
   auto step = std::make_unique<Step>(items.size(), telemetry_, completion);
   for (size_t i = 0; i < items.size(); ++i) step->results[i].requestId = items[i].requestId;

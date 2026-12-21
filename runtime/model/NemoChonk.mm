@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <cmath>
 #include <cstring>
 #include <optional>
@@ -3209,11 +3210,12 @@ struct NemoChonk::Impl final {
         std::ranges::all_of(batch, [](const LaneSubmit &it) { return !it.proposals && !it.externalProposals; });
     const uint32_t maxBatchRows = allowPrefillGroup ? (capacity * prefillChunks) : capacity;
     uint32_t totalRows = 0;
-    uint32_t seenMask = 0;
+    // One bit a lane: a 32-bit mask wraps at lane 32 on arm64.
+    std::bitset<maximumLanes> seenMask;
     for (const auto &item : batch) {
-      if (item.lane >= numLanes || (seenMask & (1u << item.lane)))
+      if (item.lane >= numLanes || seenMask.test(item.lane))
         throw std::invalid_argument("invalid or duplicate NemoChonk lane");
-      seenMask |= 1u << item.lane;
+      seenMask.set(item.lane);
       const auto &L = lanes[item.lane];
       const uint32_t maxPropLimit = hasExternalDraft ? SPLASH_DRAFT_PROPOSAL_TOKENS : predictionDepth;
       const bool canPropose = hasExternalDraft || (hasPredictor && L.predict);
