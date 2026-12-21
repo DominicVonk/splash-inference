@@ -147,7 +147,9 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
     if (m.inputs % 32 != 0) throw std::invalid_argument("Q8 text matrix requires inputs % 32 == 0");
     requireBytes(m.values, uint64_t{m.inputs} * m.outputs, "Q8 text codes");
     requireBytes(m.scales, uint64_t{m.inputs / 32u} * m.outputs * 2, "Q8 text scales");
-    if (rows >= 32 && !floatOutput && m.outputs % 64 == 0 && m.inputs % 64 == 0 &&
+    // The 64-row tile from 128 rows: below that the 16-row tile is as fast or
+    // faster (a 32-row decode step took 232 ms on it against 299 on an M3 Ultra).
+    if (rows >= 128 && !floatOutput && m.outputs % 64 == 0 && m.inputs % 64 == 0 &&
         x.sizeBytes() >= uint64_t{(rows + 63u) / 64u * 64u} * m.inputs * 2) {
       // At 2048 rows the accelerator reuses each unpacked matrix across
       // 32 row tiles. Smaller batches keep their fused tile.
