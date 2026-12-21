@@ -2,8 +2,10 @@
 
 #include "model/Model.hpp"
 #include "model/NemoChonk.hpp"
+#include "model/StepCosts.hpp"
 #include "model/WeightMemory.hpp"
 
+#include <optional>
 #include <unordered_map>
 
 namespace splash::model {
@@ -83,6 +85,9 @@ private:
   std::shared_ptr<std::atomic<uint32_t>> liveStates_;
   bool allocated_ = false;
   NemoChonk model_;
+  // The measured cost of a decode cycle's rows (CostLine), which sets each
+  // lane's built-in predictor depth; none with an external draft.
+  std::optional<CostLine> costLine_;
   std::vector<std::optional<uint64_t>> laneOwner_;
   std::unordered_map<uint64_t, std::unique_ptr<Sequence>> sequences_;
 };

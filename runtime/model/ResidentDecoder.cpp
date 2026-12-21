@@ -6,11 +6,13 @@
 #include "metal/abi/SparseSelect.h"
 
 #include <algorithm>
+#include <array>
 #include <bitset>
 #include <cmath>
 #include <deque>
 #include <numeric>
 #include <random>
+#include <span>
 
 namespace splash::model {
 namespace {
@@ -36,6 +38,11 @@ uint32_t prefillCommandRows(uint32_t context, bool streamedExperts) noexcept {
   const uint32_t groups = prefillGroupChunks(context, streamedExperts);
   return std::max(chunk, std::min<uint32_t>(context, chunk * groups));
 }
+
+// The rows where a decode step's kernels change (HybridText::project and
+// routedExecute): two rows, the scalar rows from five, the 16-row tiles from
+// nine, and the 64-row tiles and the latent MoE's batch tiles from 128.
+constexpr std::array<uint32_t, 5> kStepClasses{1, 2, 5, 9, 128};
 
 class Step final : public ModelBatchTicket {
 public:
@@ -171,7 +178,6 @@ struct ResidentDecoder::Sequence final {
   double dflashAccNum = 3.5;
   double dflashAccDen = 5.0;
   uint32_t draftCooldown = 0;
-  uint32_t mtpCooldown = 0;
   LookupIndex lookup;
   std::vector<uint32_t> mask, scoreTokens;
   std::unordered_map<uint32_t, uint32_t> counts;
@@ -208,66 +214,44 @@ struct ResidentDecoder::Sequence final {
   // Past the sparse key limit, each target step also pays for selection.
   bool longContext() const { return prefill + generated > SPARSE_KEYS; }
 
-  uint32_t targetProposals(uint32_t activeLanes, bool externalDraft = false, bool streamedExperts = false) {
+  // The proposals an external DFlash2 draft makes this cycle; the built-in
+  // predictor's depth comes from the cost line (ResidentDecoder::submit).
+  uint32_t externalProposals(uint32_t activeLanes, bool streamedExperts) {
     if (limit <= generated) return 0;
     const uint32_t remaining = limit - generated;
-    if (externalDraft) {
-      if (!predicts(2u) || activeLanes >= 4) return 0;
-      uint32_t maxCap = activeLanes == 1 ? NemoChonk::maxExternalProposals : (activeLanes == 2 ? 3u : 1u);
-      maxCap = std::min(maxCap, remaining);
-      if (thinking && budget) {
-        if (generated + 2 >= budget->tokens) return 0;
-        maxCap = std::min(maxCap, budget->tokens - generated - 2);
-      }
-      if (!maxCap) return 0;
-      if (draftCooldown > 0) {
-        --draftCooldown;
-        if (draftCooldown > 0) return 0;
-        // Probe after cooldown so drafting recovers when output becomes predictable.
-        dflashAccNum = std::max(dflashAccNum, 0.48 * dflashAccDen);
-        return std::min<uint32_t>(2u, maxCap);
-      }
-      const double p = std::clamp(dflashAccNum / std::max(dflashAccDen, 1e-6), 0.05, 0.95);
-      const double singleMs = activeLanes == 1 ? (longContext() ? 18.0 : 14.0) : (activeLanes == 2 ? 21.5 : 29.5);
-      const double baseMs = singleMs + (streamedExperts ? 4.3 : 3.8);
-      const double rowMs = activeLanes == 1 ? (streamedExperts ? 3.8 : 2.4) : (activeLanes == 2 ? 4.0 : 4.8);
-      uint32_t bestK = longContext() ? 1u : 0u;
-      double bestRate = longContext() ? 0.0 : (1.0 / singleMs);
-      double expected = 1.0, pPow = 1.0;
-      for (uint32_t k = 1; k <= maxCap; ++k) {
-        pPow *= p;
-        expected += pPow;
-        const double rate = expected / (baseMs + rowMs * k);
-        if (rate > bestRate) {
-          bestRate = rate;
-          bestK = k;
-        }
-      }
-      if (!bestK) draftCooldown = 6u;
-      return bestK;
+    if (!predicts(2u) || activeLanes >= 4) return 0;
+    uint32_t maxCap = activeLanes == 1 ? NemoChonk::maxExternalProposals : (activeLanes == 2 ? 3u : 1u);
+    maxCap = std::min(maxCap, remaining);
+    if (thinking && budget) {
+      if (generated + 2 >= budget->tokens) return 0;
+      maxCap = std::min(maxCap, budget->tokens - generated - 2);
     }
-    if (!predicts()) return 0;
-    uint32_t cap = NemoChonk::predictionDepth;
-    if (activeLanes >= 4) {
-      // With 512 routed MXFP4 experts (top-10/tok), B >= 4 lanes already
-      // saturate distinct experts; skipping MTP avoids 3x draft passes and
-      // 4x verify-row expansion while keeping predictor KV warm for resume.
-      return 0;
-    } else if (activeLanes == 3) {
-      cap = 1;
-    } else if (activeLanes == 2) {
-      cap = mtpAcceptEma >= 0.70 ? 3u : 2u;
-    } else if (!longContext() && mtpCooldown > 0) {
-      return 0;
-    } else if (streamedExperts && !longContext() && !thinking && !sampling.temperature) {
-      // An extra rejected row routes more experts and issues another
-      // draft projection. Keep deep batches for predictable stretches.
-      cap = mtpAcceptEma >= 0.70 ? 3u : (mtpAcceptEma >= 0.49 ? 2u : 1u);
-    } else {
-      const double t3 = streamedExperts ? (sampling.temperature > 0.0 ? 0.62 : 0.60) : 0.55;
-      cap = mtpAcceptEma >= t3 ? 3u : (mtpAcceptEma >= 0.34 ? 2u : 1u);
+    if (!maxCap) return 0;
+    if (draftCooldown > 0) {
+      --draftCooldown;
+      if (draftCooldown > 0) return 0;
+      // Probe after cooldown so drafting recovers when output becomes predictable.
+      dflashAccNum = std::max(dflashAccNum, 0.48 * dflashAccDen);
+      return std::min<uint32_t>(2u, maxCap);
     }
-    return std::min(cap, remaining);
+    const double p = std::clamp(dflashAccNum / std::max(dflashAccDen, 1e-6), 0.05, 0.95);
+    const double singleMs = activeLanes == 1 ? (longContext() ? 18.0 : 14.0) : (activeLanes == 2 ? 21.5 : 29.5);
+    const double baseMs = singleMs + (streamedExperts ? 4.3 : 3.8);
+    const double rowMs = activeLanes == 1 ? (streamedExperts ? 3.8 : 2.4) : (activeLanes == 2 ? 4.0 : 4.8);
+    uint32_t bestK = longContext() ? 1u : 0u;
+    double bestRate = longContext() ? 0.0 : (1.0 / singleMs);
+    double expected = 1.0, pPow = 1.0;
+    for (uint32_t k = 1; k <= maxCap; ++k) {
+      pPow *= p;
+      expected += pPow;
+      const double rate = expected / (baseMs + rowMs * k);
+      if (rate > bestRate) {
+        bestRate = rate;
+        bestK = k;
+      }
+    }
+    if (!bestK) draftCooldown = 6u;
+    return bestK;
   }
 
   void noteMtpAcceptance(uint32_t drafted, uint32_t accepted, bool externalDraft = false) {
@@ -284,14 +268,6 @@ struct ResidentDecoder::Sequence final {
     }
     const double observed = double(accepted) / double(denom);
     mtpAcceptEma = 0.85 * mtpAcceptEma + 0.15 * observed;
-    if (!longContext() && mtpAcceptEma < 0.10) {
-      mtpCooldown = 4;
-      mtpAcceptEma = 0.22;
-    }
-  }
-
-  void noteMtpSkipped() {
-    if (mtpCooldown > 0) --mtpCooldown;
   }
 
   bool usesGpuVerifyArgmax(uint32_t lookahead = NemoChonk::predictionDepth + 1) const {
@@ -572,6 +548,7 @@ ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesy
              prefillGroupChunks(context, expertStreaming.memoryBytes != 0)),
       laneOwner_(lanes) {
   telemetry_.visionArenaBytes = model_.visionArenaBytes();
+  if (model_.hasPredictor() && !model_.hasExternalDraft()) costLine_.emplace(lanes_, kStepClasses);
 }
 
 ResidentDecoder::~ResidentDecoder() = default;
@@ -889,7 +866,45 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
   active.reserve(continuing.size());
   lookupBuffers.reserve(continuing.size());
   const bool externalDraft = model_.hasExternalDraft();
-  for (const auto &c : continuing) {
+  // The built-in predictor's depth for each lane from the measured cost of a
+  // cycle's rows (CostLine): a lane drafts the rows whose chance of
+  // acceptance, its acceptance rate to the row's depth, passes the line's
+  // floor, the line's cost of a row at the lanes' latest tokens per ms.
+  std::vector<uint32_t> costDepth(continuing.size(), 0);
+  bool constrainedCycle = false;
+  if (costLine_ && !continuing.empty()) {
+    std::vector<std::array<float, NemoChonk::predictionDepth>> laneChances(continuing.size());
+    std::vector<std::span<const float>> chances(continuing.size());
+    std::vector<uint32_t> holds(continuing.size());
+    for (size_t i = 0; i < continuing.size(); ++i) {
+      const auto &c = continuing[i];
+      const auto &s = *sequences_.at(c.requestId);
+      const auto &item = items[c.itemIndex];
+      constrainedCycle = constrainedCycle || s.constrained;
+      const uint32_t usedNow = model_.length(c.lane);
+      const uint32_t pageCap =
+          std::min<uint32_t>(static_cast<uint32_t>(item.pageTable.size()) * kv::kPageTokens, model_.context());
+      const uint32_t room = pageCap > usedNow + 1 ? pageCap - usedNow - 1 : 0u;
+      const uint32_t depth = s.predicts() && s.limit > s.generated
+                                 ? std::min({NemoChonk::predictionDepth, s.limit - s.generated, room})
+                                 : 0u;
+      const float rate = static_cast<float>(std::clamp(s.mtpAcceptEma, 0.05, 0.95));
+      float chance = 1.0F;
+      for (uint32_t d = 0; d < depth; ++d) {
+        chance *= rate;
+        laneChances[i][d] = chance;
+      }
+      chances[i] = std::span<const float>(laneChances[i].data(), depth);
+      holds[i] = 1 + depth;
+    }
+    const StepCosts::Choice choice = costLine_->choose(chances, holds, constrainedCycle);
+    for (size_t i = 0; i < continuing.size(); ++i)
+      costDepth[i] = choice.floor > 0.0F ? static_cast<uint32_t>(std::ranges::count_if(
+                                               chances[i], [&](float chance) { return chance >= choice.floor; }))
+                                         : static_cast<uint32_t>(chances[i].size());
+  }
+  for (size_t ci = 0; ci < continuing.size(); ++ci) {
+    const auto &c = continuing[ci];
     const auto &item = items[c.itemIndex];
     auto &s = *sequences_.at(c.requestId);
     auto &result = step->results[c.itemIndex];
@@ -897,10 +912,9 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     const uint32_t pageCap = std::min<uint32_t>(
         static_cast<uint32_t>(item.pageTable.size()) * kv::kPageTokens, model_.context());
     const uint32_t room = pageCap > usedNow + 1 ? (pageCap - usedNow - 1) : 0u;
-    uint32_t count =
-        (externalDraft || model_.hasPredictor())
-            ? std::min(s.targetProposals(activeLanes, externalDraft, model_.streamsExperts()), room)
-            : 0u;
+    uint32_t count = costLine_      ? std::min(costDepth[ci], room)
+                     : externalDraft ? std::min(s.externalProposals(activeLanes, model_.streamsExperts()), room)
+                                     : 0u;
     uint32_t extCount = 0;
     std::array<uint32_t, NemoChonk::maxExternalProposals> lookupToks{};
     std::span<const uint32_t> submitTokens = result.outputTokens;
@@ -956,12 +970,16 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
   }
   if (!batch.empty()) {
     step->command = model_.submitBatch(batch, std::move(completion), NemoChonk::Phase::Decode);
-    step->finish = [this, active = std::move(active)](std::vector<ModelStepResult> &results) {
+    step->finish = [this, active = std::move(active), started = step->started,
+                    constrainedCycle](std::vector<ModelStepResult> &results) {
+      uint32_t cycleRows = 0, cycleTokens = 0;
+      bool cycleFailed = false;
       for (const auto &e : active) {
         auto &s = *sequences_.at(e.requestId);
         auto &r = results[e.resultIndex];
+        // Every lane verifies its anchor's row and its proposals' rows.
+        cycleRows += 1 + e.count;
         if (!e.count) {
-          s.noteMtpSkipped();
           if (e.gpuArgmax) {
             model_.finishStep(e.lane, false);
             const uint32_t next = model_.verifiedArgmax(0, e.lane);
@@ -975,6 +993,8 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
           } else {
             model_.finishStep(e.lane, true);
           }
+          cycleTokens += 1;
+          cycleFailed = cycleFailed || !r.failure.empty();
           continue;
         }
         const uint32_t verifyLimit = e.isDFlash ? model_.dflashProposalCount(e.lane) : e.count;
@@ -1065,7 +1085,14 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
         if (!e.isLookup && r.failure.empty() && !r.finished)
           s.noteMtpAcceptance(verifyLimit, r.acceptedDraftTokens, e.isDFlash);
         model_.commit(r.acceptedDraftTokens, e.lane, copyBonusLogits);
+        cycleTokens += 1 + r.acceptedDraftTokens;
+        cycleFailed = cycleFailed || !r.failure.empty();
       }
+      const auto cycleLanes = static_cast<uint32_t>(active.size());
+      const double cycleMilliseconds = awakeMilliseconds() - started;
+      if (costLine_ && !cycleFailed && cycleRows >= cycleLanes && cycleRows <= cycleLanes * CostLine::kBlockRows &&
+          cycleTokens >= cycleLanes && cycleTokens <= cycleRows && cycleMilliseconds > 0.0)
+        costLine_->observe(cycleLanes, constrainedCycle, cycleRows, cycleTokens, cycleMilliseconds);
     };
   }
   return step;
