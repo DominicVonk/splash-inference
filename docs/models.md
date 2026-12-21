@@ -193,8 +193,8 @@ The Metal engine keeps the weights and KV in unified memory. At full
 context the startup reservation is about 67 GiB for Nano and about 260 GiB for
 Flash, plus the memory macOS and other applications need. A smaller
 `--max-context` reduces the KV store. `--language-only` skips the vision
-encoder. Up to eight requests can decode concurrently via
-`--max-concurrent-requests` (default 4); each lane keeps its own recurrent
+encoder. Up to 64 requests, the engine's batch width, can decode concurrently
+via `--max-concurrent-requests` (default 4); each lane keeps its own recurrent
 state while sharing batched weight passes and the in-memory KV page pool.
 Additional requests queue. Hybrid in-memory prefix caching snapshots the
 recurrent GDP states, target/predictor KV pages and last readout at shared
@@ -219,10 +219,12 @@ read-ahead during prefill), fitting Nano on 64 GiB Macs (~39 GiB Metal memory
 at `--expert-memory 28G --weights auto`) and Flash on smaller Apple Silicon
 Macs. On Macs whose budget holds the full checkpoint, `auto` keeps all experts
 resident. For unconstrained text generation (both greedy and sampled) the
-built-in predictor adapts its proposal depth up to three tokens using a
-draft-only Q4 shadow copy of the LM head (with prompt-lookup copy drafting up
-to seven tokens via `LookupIndex` on strong matches, and direct batched target
-decode at four or more active lanes); target verification retains the recurrent
+built-in predictor proposes up to three tokens through a 2-bit proxy of the LM
+head (with prompt-lookup copy drafting up to seven tokens via `LookupIndex` on
+strong matches). Each lane's depth follows the measured cost of a decode
+cycle's rows (`CostLine`): a lane drafts the tokens whose chance of acceptance
+is worth a row at the lanes' latest tokens per millisecond, at every lane
+count. Target verification retains the recurrent
 state of the accepted prefix (with lossless rejection sampling when
 `temperature > 0`). Grammar constraints, penalties and image prompts use
 target-only decoding.
