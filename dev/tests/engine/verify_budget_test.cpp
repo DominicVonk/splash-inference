@@ -18,10 +18,17 @@
 // its allocation gives a lane more than a draft's block, the fewest rows
 // among equals, against a brute force; before its lane count is measured it
 // is a draft's block a lane; a table's line recalls its costs, and a line of
-// another table's points none.
+// another table's points none. A cycle's draft rows by measured cycle costs
+// (model::RowCosts) are the best chances up to the row count with the most
+// expected tokens per millisecond, by its samples or else a line, the fewest
+// rows among equals, every row with no price and none while a prompt waits;
+// no count past a waiting prompt's bound; every 16th cycle with no prompt
+// waiting, the count sampled least. A row's acceptance at its depth counts
+// the rows the lanes tested there.
 #include "TestChecks.hpp"
 #include "TestLanes.hpp"
 #include "model/Model.hpp"
+#include "model/RowCosts.hpp"
 #include "model/StepCosts.hpp"
 #include "model/VerifyBudget.hpp"
 #include "ops/Linear.hpp"
@@ -36,6 +43,7 @@
 #include <map>
 #include <optional>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -45,6 +53,7 @@
 
 using splash::model::CostLine;
 using splash::model::ExecutionLimits;
+using splash::model::RowCosts;
 using splash::model::StepCosts;
 using splash::model::VerifyBudget;
 using splash::test::rejects;
@@ -1556,6 +1565,159 @@ void costLinePastEightLanes() {
   require(line.line(64, false).has_value(), "a cycle of 64 lanes was no sample");
 }
 
+// Row costs of a predictor's three draft rows a lane, a cycle's draft rows
+// for each lane's chances, best first, and a line (a, b) pricing a + b rows.
+using Rows = RowCosts<3>;
+using Chances = std::vector<std::vector<float>>;
+using Line = std::optional<std::pair<double, double>>;
+constexpr double kNoBound = std::numeric_limits<double>::infinity();
+
+std::vector<uint32_t> draftRows(Rows &costs, const Chances &chances, const Line &line, double bound = kNoBound) {
+  const std::vector<std::span<const float>> lanes(chances.begin(), chances.end());
+  return costs.depths(lanes, line, bound);
+}
+
+void requireRows(const std::vector<uint32_t> &got, const std::vector<uint32_t> &expected, const std::string &what) {
+  const auto text = [](const std::vector<uint32_t> &rows) {
+    std::string out = "{";
+    for (size_t lane = 0; lane < rows.size(); ++lane) out += (lane ? ", " : "") + std::to_string(rows[lane]);
+    return out + "}";
+  };
+  require(got == expected, what + " drafted " + text(got) + ", not " + text(expected));
+}
+
+// With no price for its rows, from a sample or a line, a cycle drafts every
+// row, CostLine's block, and while a prompt waits none.
+void rowCostsWithoutPrices() {
+  Rows costs(kLanes);
+  const Chances chances{{0.9F, 0.8F, 0.7F}, {0.6F, 0.5F, 0.4F}};
+  requireRows(draftRows(costs, chances, std::nullopt), {3, 3}, "a cycle of no price");
+  requireRows(draftRows(costs, chances, std::pair{-5.0, 1.0}), {3, 3}, "a cycle the line priced below zero");
+  requireRows(draftRows(costs, chances, std::nullopt, 500.0), {0, 0}, "a cycle of no price while a prompt waits");
+}
+
+// A cycle drafts the rows with the best chances, over every lane, up to the
+// row count with the most expected tokens per millisecond: a count priced by
+// its samples, a decayed mean of its cycles' times, or else by the line, and
+// the fewest rows among equals.
+void rowCostsTakeTheBestRate() {
+  const Line line = std::pair{10.0, 30.0};
+  Rows costs(kLanes);
+  // 1, 1.9, 2.7 and 3.4 expected tokens at 40, 70, 100 and 130 ms.
+  requireRows(draftRows(costs, {{0.9F, 0.8F, 0.7F}}, line), {1}, "a lane by the line");
+  costs.observe(1, 3, 40.0);
+  requireRows(draftRows(costs, {{0.9F, 0.8F, 0.7F}}, line), {2}, "a lane whose 3 rows took 40 ms");
+  // 2, 2.9, 3.7, 4.4, 4.9, 5.1 and 5.2 expected tokens at 40 to 100 ms: the
+  // third best chance is the second lane's second.
+  requireRows(draftRows(costs, {{0.9F, 0.5F, 0.2F}, {0.8F, 0.7F, 0.1F}}, std::pair{20.0, 10.0}), {1, 2},
+              "two lanes by the line");
+
+  // 2 rows at 16 and then 24 ms cost 18, so a draft row (2 tokens in 18 ms)
+  // beats none (1 in 10); their mean or the last time would not.
+  Rows sampled(kLanes);
+  for (const auto &[rows, milliseconds] :
+       {std::pair{1U, 10.0}, std::pair{2U, 16.0}, std::pair{2U, 24.0}, std::pair{3U, 40.0}, std::pair{4U, 60.0}})
+    sampled.observe(1, rows, milliseconds);
+  requireRows(draftRows(sampled, {{1.0F, 1.0F, 1.0F}}, std::nullopt), {1}, "a lane of sampled rows");
+
+  Rows even(kLanes);
+  for (uint32_t rows = 1; rows <= 4; ++rows) even.observe(1, rows, 10.0 * rows);
+  requireRows(draftRows(even, {{1.0F, 1.0F, 1.0F}}, std::nullopt), {0}, "a lane whose every row count runs as fast");
+}
+
+// While a prompt waits, a cycle drafts no row count priced past the bound,
+// though its anchors alone run whatever their price.
+void rowCostsWithinTheBound() {
+  Rows costs(kLanes);
+  const Line line = std::pair{100.0, 1.0};
+  const Chances chances{{0.9F, 0.8F, 0.7F}};
+  // 1, 1.9, 2.7 and 3.4 expected tokens at 101, 102, 103 and 104 ms.
+  requireRows(draftRows(costs, chances, line), {3}, "a lane with no prompt waiting");
+  requireRows(draftRows(costs, chances, line, 102.5), {1}, "a lane bounded at 102.5 ms");
+  requireRows(draftRows(costs, chances, line, 50.0), {0}, "a lane bounded below its anchor's price");
+}
+
+// Every 16th cycle of a lane count with no prompt waiting drafts the row
+// count it has sampled least, the fewest rows among equals; a bounded cycle
+// does not, and each lane count counts its own cycles.
+void rowCostsExploreTheLeastSampled() {
+  const Line line = std::pair{10.0, 30.0};
+  const Chances chances{{0.9F, 0.8F, 0.7F}};
+  Rows costs(kLanes);
+  // At the line's prices: 1 and 2 rows sampled twice, 3 rows once, 4 never.
+  for (const auto &[rows, milliseconds] :
+       {std::pair{1U, 40.0}, std::pair{1U, 40.0}, std::pair{2U, 70.0}, std::pair{2U, 70.0}, std::pair{3U, 100.0}})
+    costs.observe(1, rows, milliseconds);
+  for (uint32_t cycle = 1; cycle < Rows::kExploreCycles; ++cycle) {
+    draftRows(costs, {{0.9F}, {0.8F}}, line);
+    requireRows(draftRows(costs, chances, line), {1}, "a lane's cycle " + std::to_string(cycle));
+  }
+  requireRows(draftRows(costs, chances, line), {3}, "a lane's 16th cycle");
+  requireRows(draftRows(costs, chances, line), {1}, "a lane's 17th cycle");
+  costs.observe(1, 4, 130.0);
+  for (uint32_t cycle = 18; cycle < 2 * Rows::kExploreCycles; ++cycle) draftRows(costs, chances, line);
+  requireRows(draftRows(costs, chances, line), {2}, "a lane's 32nd cycle with 3 and 4 rows sampled once");
+
+  Rows bounded(kLanes);
+  for (uint32_t cycle = 1; cycle < Rows::kExploreCycles; ++cycle) draftRows(bounded, chances, line);
+  requireRows(draftRows(bounded, chances, line, 1000.0), {1}, "a lane's 16th cycle while a prompt waits");
+}
+
+// A cycle of no lanes, of more lanes than the table's, of fewer rows than
+// lanes or more than a draft's block a lane, or of a time that is not
+// positive is no sample; a cycle of more lanes than the table's drafts every
+// row.
+void rowCostsIgnoreImpossibleCycles() {
+  const Line line = std::pair{10.0, 30.0};
+  Rows costs(2), fresh(2);
+  costs.observe(0, 1, 10.0);
+  costs.observe(3, 6, 10.0);
+  costs.observe(2, 1, 10.0);
+  costs.observe(1, CostLine::kBlockRows + 1, 10.0);
+  for (const double milliseconds : {0.0, -1.0, double(NAN)}) costs.observe(1, 2, milliseconds);
+  for (const Chances &chances : {Chances{{0.9F, 0.8F, 0.7F}}, Chances{{0.9F, 0.8F, 0.7F}, {0.6F, 0.5F, 0.4F}}})
+    requireRows(draftRows(costs, chances, line), draftRows(fresh, chances, line),
+                std::to_string(chances.size()) + " lanes after impossible cycles");
+  requireRows(draftRows(costs, {{0.9F}, {0.8F}, {0.7F}}, line), {1, 1, 1}, "three lanes of a two-lane table");
+}
+
+// A draft row's acceptance at its depth, where the rows before it were
+// accepted, starts at the prior, 0.75 over two trials, and counts each row a
+// lane tested there, its first and each whose rows before it were accepted,
+// over every lane. Older cycles weigh 0.99 a cycle, and a depth past the
+// predictor's reads its last.
+void rowCostsAcceptanceByDepth() {
+  Rows costs(kLanes);
+  for (const uint32_t depth : {1U, 2U, 3U, 7U})
+    require(costs.conditional(depth) == 0.75, "depth " + std::to_string(depth) + " did not start at the prior");
+  const auto expect = [&](uint32_t depth, double kept, double tested, const std::string &after) {
+    const double expected = (kept + 2.0 * 0.75) / (tested + 2.0);
+    require(std::fabs(costs.conditional(depth) - expected) <= 1e-12,
+            "depth " + std::to_string(depth) + " after " + after + " read " +
+                std::to_string(costs.conditional(depth)) + ", not " + std::to_string(expected));
+  };
+  // Three rows drafted and one accepted: the first kept, the second tested
+  // and rejected, the third never tested.
+  costs.noteAcceptance(3, 1);
+  expect(1, 1.0, 1.0, "3 drafted, 1 kept");
+  expect(2, 0.0, 1.0, "3 drafted, 1 kept");
+  expect(3, 0.0, 0.0, "3 drafted, 1 kept");
+  // A lane that drafts one row tests its first alone.
+  costs.noteAcceptance(1, 1);
+  expect(1, 0.99 + 1.0, 0.99 + 1.0, "1 drafted, 1 kept");
+  expect(2, 0.0, 1.0, "1 drafted, 1 kept");
+  // Five drafted rows count as the predictor's three.
+  costs.noteAcceptance(5, 5);
+  expect(1, 0.99 * 1.99 + 1.0, 0.99 * 1.99 + 1.0, "5 drafted, 5 kept");
+  expect(2, 1.0, 0.99 + 1.0, "5 drafted, 5 kept");
+  expect(3, 1.0, 1.0, "5 drafted, 5 kept");
+  expect(4, 1.0, 1.0, "5 drafted, 5 kept");
+  // A first row rejected ends its cycle's count.
+  costs.noteAcceptance(2, 0);
+  expect(1, 0.99 * (0.99 * 1.99 + 1.0), 0.99 * (0.99 * 1.99 + 1.0) + 1.0, "2 drafted, none kept");
+  expect(2, 1.0, 0.99 + 1.0, "2 drafted, none kept");
+}
+
 } // namespace
 
 int main() {
@@ -1582,6 +1744,12 @@ int main() {
     pricesBetweenMeasuredWidths();
     stepResiduals();
     costLinePastEightLanes();
+    rowCostsWithoutPrices();
+    rowCostsTakeTheBestRate();
+    rowCostsWithinTheBound();
+    rowCostsExploreTheLeastSampled();
+    rowCostsIgnoreImpossibleCycles();
+    rowCostsAcceptanceByDepth();
   } catch (const std::exception &error) {
     std::cerr << "verify_budget_test: FAIL: " << error.what() << '\n';
     return 1;
