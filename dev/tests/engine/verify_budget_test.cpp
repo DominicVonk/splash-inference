@@ -21,9 +21,10 @@
 // another table's points none. A cycle's draft rows by measured cycle costs
 // (model::RowCosts) are the best chances up to the row count with the most
 // expected tokens per millisecond, by its samples or else a line, the fewest
-// rows among equals, every row with no price and none while a prompt waits;
-// no count past a waiting prompt's bound; every 16th cycle with no prompt
-// waiting, the count sampled least. A row's acceptance at its depth counts
+// rows among equals, every row with no price; while a prompt waits, no count
+// without a price or past the bound, each passed over rather than ending the
+// search; every 16th cycle with no prompt waiting, the count sampled least.
+// A row's acceptance at its depth counts
 // the rows the lanes tested there.
 #include "TestChecks.hpp"
 #include "TestLanes.hpp"
@@ -1587,13 +1588,21 @@ void requireRows(const std::vector<uint32_t> &got, const std::vector<uint32_t> &
 }
 
 // With no price for its rows, from a sample or a line, a cycle drafts every
-// row, CostLine's block, and while a prompt waits none.
+// row, CostLine's block. While a prompt waits it passes over a row count of
+// no price: it drafts none when no count has one, and otherwise the best of
+// those that do.
 void rowCostsWithoutPrices() {
   Rows costs(kLanes);
   const Chances chances{{0.9F, 0.8F, 0.7F}, {0.6F, 0.5F, 0.4F}};
   requireRows(draftRows(costs, chances, std::nullopt), {3, 3}, "a cycle of no price");
   requireRows(draftRows(costs, chances, std::pair{-5.0, 1.0}), {3, 3}, "a cycle the line priced below zero");
   requireRows(draftRows(costs, chances, std::nullopt, 500.0), {0, 0}, "a cycle of no price while a prompt waits");
+  // 1 and 1.9 expected tokens at 100 and 110 ms, 3 and 4 rows unpriced.
+  Rows some(kLanes);
+  some.observe(1, 1, 100.0);
+  some.observe(1, 2, 110.0);
+  requireRows(draftRows(some, {{0.9F, 0.8F, 0.7F}}, std::nullopt, 500.0), {1},
+              "a lane of two priced row counts while a prompt waits");
 }
 
 // A cycle drafts the rows with the best chances, over every lane, up to the
@@ -1626,7 +1635,10 @@ void rowCostsTakeTheBestRate() {
 }
 
 // While a prompt waits, a cycle drafts no row count priced past the bound,
-// though its anchors alone run whatever their price.
+// though its anchors alone run whatever their price, and a count priced at
+// the bound runs. A count past it is passed over, not the end of the search:
+// a stalled or cold cycle can leave a count priced above larger ones, which
+// still run when their samples or the line price them within the bound.
 void rowCostsWithinTheBound() {
   Rows costs(kLanes);
   const Line line = std::pair{100.0, 1.0};
@@ -1634,7 +1646,28 @@ void rowCostsWithinTheBound() {
   // 1, 1.9, 2.7 and 3.4 expected tokens at 101, 102, 103 and 104 ms.
   requireRows(draftRows(costs, chances, line), {3}, "a lane with no prompt waiting");
   requireRows(draftRows(costs, chances, line, 102.5), {1}, "a lane bounded at 102.5 ms");
+  requireRows(draftRows(costs, chances, line, 102.0), {1}, "a lane bounded at its 2-row price");
   requireRows(draftRows(costs, chances, line, 50.0), {0}, "a lane bounded below its anchor's price");
+
+  // 1, 1.9, 2.7 and 3.4 expected tokens at 100, 600, 150 and 180 ms.
+  Rows uneven(kLanes);
+  for (const auto &[rows, milliseconds] :
+       {std::pair{1U, 100.0}, std::pair{2U, 600.0}, std::pair{3U, 150.0}, std::pair{4U, 180.0}})
+    uneven.observe(1, rows, milliseconds);
+  requireRows(draftRows(uneven, chances, std::nullopt, 500.0), {3}, "a lane bounded at 500 ms past a 600 ms count");
+  // 1 and 1.9 expected tokens at 100 and 600 ms, 2.7 and 3.4 at the line's
+  // 120 and 130.
+  Rows lined(kLanes);
+  lined.observe(1, 1, 100.0);
+  lined.observe(1, 2, 600.0);
+  requireRows(draftRows(lined, chances, std::pair{90.0, 10.0}, 500.0), {3},
+              "a lane bounded at 500 ms past a 600 ms count, the line pricing the rest");
+  // 1 and 1.9 expected tokens at 100 and 110 ms, 3 rows at 600 and 4 unpriced.
+  Rows partial(kLanes);
+  for (const auto &[rows, milliseconds] : {std::pair{1U, 100.0}, std::pair{2U, 110.0}, std::pair{3U, 600.0}})
+    partial.observe(1, rows, milliseconds);
+  requireRows(draftRows(partial, chances, std::nullopt, 500.0), {1},
+              "a lane bounded at 500 ms with its largest count unpriced");
 }
 
 // Every 16th cycle of a lane count with no prompt waiting drafts the row

@@ -44,9 +44,14 @@ public:
   // that verify every anchor and the draft rows with the best chances, the one
   // with the most expected tokens per millisecond, a row count priced by its
   // own samples or else by the line, and among equals the fewest rows; with no
-  // price, every row (CostLine's block). Every kExploreCycles-th cycle of a
-  // lane count takes the row count it has sampled least, so a cheap row count
-  // the line prices high is found.
+  // price, every row (CostLine's block). While a prompt waits (a finite
+  // bound), a row count with no price or priced past the bound is passed over
+  // rather than ending the search, since samples need not climb with rows: a
+  // larger count priced within the bound, by its samples or the line, still
+  // runs and then has samples of its own. The anchors run whatever their
+  // price. Every kExploreCycles-th cycle of a lane
+  // count, unless bounded, takes the row count it has sampled least, so a
+  // cheap row count the line prices high is found.
   std::vector<uint32_t> depths(std::span<const std::span<const float>> chances,
                                const std::optional<std::pair<double, double>> &line,
                                double boundMilliseconds = std::numeric_limits<double>::infinity()) {
@@ -72,15 +77,17 @@ public:
           }
       } else {
         double best = -1.0, expected = lanes;
+        take = 0;
         for (uint32_t k = 0; k <= most; ++k) {
           if (k) expected += drafts[k - 1].chance;
           const Entry &e = entry(lanes, lanes + k);
           const double price = e.samples ? e.milliseconds : (line ? line->first + line->second * (lanes + k) : 0.0);
           if (!(price > 0.0)) {
-            take = bounded ? 0 : most;
+            if (bounded) continue;
+            take = most;
             break;
           }
-          if (k && price > boundMilliseconds) break;
+          if (k && price > boundMilliseconds) continue;
           if (const double rate = expected / price; rate > best) {
             best = rate;
             take = k;
