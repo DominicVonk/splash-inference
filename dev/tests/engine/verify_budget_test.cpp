@@ -1696,22 +1696,27 @@ void rowCostsExploreTheLeastSampled() {
   requireRows(draftRows(bounded, chances, line, 1000.0), {1}, "a lane's 16th cycle while a prompt waits");
 }
 
-// A cycle of no lanes, of more lanes than the table's, of fewer rows than
-// lanes or more than a draft's block a lane, or of a time that is not
-// positive is no sample; a cycle of more lanes than the table's drafts every
-// row.
+// A cycle of no lanes, of fewer rows than lanes or more than a draft's block a
+// lane, or of a time that is not positive is no sample, and neither is one of
+// more lanes than the table's, which has no entry for it (only a sanitizer
+// build would see that one written past the table); a cycle of more lanes
+// than the table's drafts every row.
 void rowCostsIgnoreImpossibleCycles() {
   const Line line = std::pair{10.0, 30.0};
   Rows costs(2), fresh(2);
+  costs.observe(0, 0, 10.0);
   costs.observe(0, 1, 10.0);
   costs.observe(3, 6, 10.0);
   costs.observe(2, 1, 10.0);
   costs.observe(1, CostLine::kBlockRows + 1, 10.0);
   for (const double milliseconds : {0.0, -1.0, double(NAN)}) costs.observe(1, 2, milliseconds);
+  require(costs.samples() == 0, "an impossible cycle was a sample");
   for (const Chances &chances : {Chances{{0.9F, 0.8F, 0.7F}}, Chances{{0.9F, 0.8F, 0.7F}, {0.6F, 0.5F, 0.4F}}})
     requireRows(draftRows(costs, chances, line), draftRows(fresh, chances, line),
                 std::to_string(chances.size()) + " lanes after impossible cycles");
   requireRows(draftRows(costs, {{0.9F}, {0.8F}, {0.7F}}, line), {1, 1, 1}, "three lanes of a two-lane table");
+  costs.observe(2, 2 * CostLine::kBlockRows, 10.0);
+  require(costs.samples() == 1, "a cycle of two lanes' every row was no sample");
 }
 
 // A draft row's acceptance at its depth, where the rows before it were

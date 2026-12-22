@@ -40,6 +40,13 @@ public:
     ++e.samples;
   }
 
+  // The cycles the table holds as samples, over every lane count and row count.
+  [[nodiscard]] uint64_t samples() const {
+    uint64_t total = 0;
+    for (const Entry &e : costs_) total += e.samples;
+    return total;
+  }
+
   // Each lane's draft rows for a cycle, its chances best first: of the cycles
   // that verify every anchor and the draft rows with the best chances, the one
   // with the most expected tokens per millisecond, a row count priced by its
