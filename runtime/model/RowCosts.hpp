@@ -17,10 +17,10 @@
 namespace splash::model {
 
 // The measured cost of a decode cycle by its lanes and rows. A decode step's
-// cost climbs in steps where its kernels change (on an M3 Ultra 4 and 5 rows
-// both take about 60 ms, and 8 and 9 rows about 119), which a line through
-// every row count (CostLine) prices as a steady slope. Depths is the most
-// draft rows a lane takes, its predictor's depth.
+// cost climbs in steps where its kernels change, and not with every row (on
+// an M3 Ultra 4 and 5 rows both take about 60 ms, and 9 rows 110 against 115
+// for 8), which a line through every row count (CostLine) prices as a steady
+// slope. Depths is the most draft rows a lane takes, its predictor's depth.
 template <uint32_t Depths> class RowCosts final {
   static_assert(Depths > 0, "a lane drafts at least one row");
 
