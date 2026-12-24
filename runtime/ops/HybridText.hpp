@@ -60,7 +60,8 @@ public:
   virtual ~LatentExpertStream() = default;
   virtual void addLoad(metal::CommandGraph &graph, uint32_t layer, uint32_t rows, bool isPrefill,
                        const metal::MetalBuffer &routes, const metal::MetalBuffer &tileDescs,
-                       const std::function<void()> &beside = {}) const = 0;
+                       const std::function<void()> &beside = {}, bool groupContinue = false,
+                       uint32_t groupRows = 0) const = 0;
   [[nodiscard]] virtual metal::MetalBuffer slotTable(uint32_t layer) const = 0;
   [[nodiscard]] virtual std::shared_ptr<const std::vector<metal::MetalBuffer>> liveChunks() const = 0;
 };
@@ -118,6 +119,8 @@ class HybridText final {
 public:
   HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t context, HybridTextConfig config = {});
   const HybridTextConfig &config() const noexcept { return config_; }
+  [[nodiscard]] std::span<const metal::MetalBuffer> scratchBuffers() const noexcept { return scratch_; }
+  void initializeConstants() const noexcept;
   void embed(metal::CommandGraph &graph, const metal::MetalBuffer &tokens, const metal::MetalBuffer &table,
              uint32_t rows) const;
   void embed(metal::CommandGraph &graph, const metal::MetalBuffer &tokens, const TextMatrix &table,
@@ -216,6 +219,7 @@ private:
   metal::MetalBuffer queries_, keys_, values_, indexQ_, indexK_, indexHeads_, scores_, positions_;
   metal::MetalBuffer selectScratch_, mqaPartials_, mqaMeta_;
   metal::MetalBuffer proxyXHalf_, proxyXBias_, proxyCandVal_, proxyCandRow_;
+  std::vector<metal::MetalBuffer> scratch_;
 };
 
 } // namespace splash::ops

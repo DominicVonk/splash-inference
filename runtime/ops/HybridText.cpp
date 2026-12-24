@@ -34,7 +34,9 @@ HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t con
       !validQuery || !config_.gdpHeads || config_.gdpHeads > 64)
     throw std::invalid_argument("invalid hybrid workspace");
   const auto bytes = [&](uint64_t size) {
-    return backend.allocateBuffer(size, metal::BufferStorage::Shared, "hybrid text scratch");
+    auto buffer = backend.allocateBuffer(size, metal::BufferStorage::Shared, "hybrid text scratch");
+    scratch_.push_back(buffer);
+    return buffer;
   };
   auto matrix = [&](uint64_t width) { return bytes(width * DenseLinear::paddedRows(rows) * 2); };
   const uint32_t queryWidth = config_.sparseQueryHeads * SPARSE_MQA_WIDTH;
@@ -46,7 +48,6 @@ HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t con
   constexpr uint32_t page = SPLASH_TARGET_KV_BLOCK_TOKENS;
   const uint32_t count = (context + page - 1) / page;
   pages = bytes(count * 4);
-  for (uint32_t i = 0; i < count; ++i) static_cast<uint32_t *>(pages.contents())[i] = i;
   streams = bytes(uint64_t{rows} * 3 * config_.dim * 4);
   input = matrix(config_.dim);
   prediction = matrix(config_.dim);
@@ -60,7 +61,6 @@ HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t con
   const uint64_t padded = DenseLinear::paddedRows(rows);
   const uint32_t packedWidth = std::max({gdpPacked, expandedWidth, LATENT_ROUTES * config_.latentWidth});
   zeros_ = bytes(uint64_t{packedWidth} * 2);
-  std::fill_n(static_cast<uint16_t *>(zeros_.contents()), packedWidth, uint16_t{});
   const uint64_t packedBytes = padded * packedWidth * 2;
   const uint64_t routeBytes = uint64_t{rows} * LATENT_ROUTES * config_.latentWidth * 2;
   const uint64_t guard = uint64_t{64} * config_.latentWidth * 2;
@@ -94,10 +94,7 @@ HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t con
   delta.recurrent = temporary(uint64_t{rows} * gdpOutput * 4);
   const uint64_t deltaOutputStart = offset;
   delta.output = temporary(padded * gdpOutput * 2);
-  std::fill_n(static_cast<uint16_t *>(groupedLatent_.contents()) + uint64_t{rows} * LATENT_ROUTES * config_.latentWidth,
-              uint64_t{64} * config_.latentWidth, uint16_t{});
-  std::fill_n(static_cast<uint16_t *>(expertHidden_.contents()) + uint64_t{rows} * LATENT_ROUTES * config_.latentHidden,
-              uint64_t{64} * config_.latentHidden, uint16_t{});
+  initializeConstants();
   // A mixer runs either delta or sparse attention. Each finishes before
   // expert expansion, including when a host step runs alongside the mixer.
   offset = 0;
@@ -121,6 +118,20 @@ HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t con
   proxyXBias_ = bytes(uint64_t{8} * (config_.dim / 32u) * 4);
   proxyCandVal_ = bytes(uint64_t{8} * TEXT_PROXY_TILES * 4 * 4);
   proxyCandRow_ = bytes(uint64_t{8} * TEXT_PROXY_TILES * 4 * 4);
+}
+
+void HybridText::initializeConstants() const noexcept {
+  constexpr uint32_t page = SPLASH_TARGET_KV_BLOCK_TOKENS;
+  const uint32_t count = (context_ + page - 1) / page;
+  auto *pagePtr = static_cast<uint32_t *>(pages.contents());
+  for (uint32_t i = 0; i < count; ++i) pagePtr[i] = i;
+  std::fill_n(static_cast<uint16_t *>(zeros_.contents()), zeros_.sizeBytes() / 2, uint16_t{});
+  std::fill_n(static_cast<uint16_t *>(groupedLatent_.contents()) +
+                  uint64_t{capacity_} * LATENT_ROUTES * config_.latentWidth,
+              uint64_t{64} * config_.latentWidth, uint16_t{});
+  std::fill_n(static_cast<uint16_t *>(expertHidden_.contents()) +
+                  uint64_t{capacity_} * LATENT_ROUTES * config_.latentHidden,
+              uint64_t{64} * config_.latentHidden, uint16_t{});
 }
 
 void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBuffer &x, const MetalBuffer &out,

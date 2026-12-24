@@ -28,12 +28,14 @@ public:
     return NemoChonk::totalExpertMemoryBytes(directory);
   }
   static uint64_t nonExpertBytes(const std::filesystem::path &directory, uint32_t context, uint32_t lanes = 1,
-                                 bool quantizeTrunk = false, bool externalDraft = false, bool vision = false) {
-    return NemoChonk::nonExpertBytes(directory, context, lanes, quantizeTrunk, externalDraft, vision);
+                                 bool quantizeTrunk = false, bool externalDraft = false, uint32_t imagePatches = 0,
+                                 bool streamedExperts = false) {
+    return NemoChonk::nonExpertBytes(directory, context, lanes, quantizeTrunk, externalDraft, imagePatches,
+                                     streamedExperts);
   }
   static uint64_t requiredBytes(const std::filesystem::path &directory, uint32_t context, uint32_t lanes = 1,
                                 bool quantizeTrunk = false, uint64_t expertMemoryBytes = 0,
-                                bool externalDraft = false, bool vision = false);
+                                bool externalDraft = false, uint32_t imagePatches = 0);
   ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
                   uint32_t imagePatches, uint32_t lanes = 1, bool quantizeTrunk = false,
                   NemoExpertStreaming expertStreaming = {},
@@ -54,15 +56,13 @@ public:
   uint64_t releaseIdleBuffer(bool) noexcept override { return 0; }
   [[nodiscard]] std::span<ElasticPool *const> pools() noexcept override { return model_.pools(); }
   [[nodiscard]] std::optional<ExpertStoreStats> expertStoreStats() const { return model_.expertStoreStats(); }
-  [[nodiscard]] metal::AllocationResult growExpertChunk(const metal::AllocationAdmission &admit) {
-    return model_.growExpertChunk(admit);
-  }
   std::optional<std::string> provideMask(uint64_t id, std::span<const uint32_t> words,
                                          std::span<const uint32_t> forced) override;
   std::unique_ptr<ModelBatchTicket> submit(const BatchPlan &plan, std::span<const ModelBatchItem> items,
                                             std::function<void()> completion) override;
 
   [[nodiscard]] ModelTelemetry telemetry() const noexcept { return telemetry_; }
+  void preparePipelines() { model_.preparePipelines(); }
   WeightMemory &weightMemory() noexcept { return model_.weightMemory(); }
 
   uint32_t pageCount() const noexcept override { return pages_; }

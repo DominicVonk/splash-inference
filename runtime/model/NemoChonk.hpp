@@ -14,6 +14,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <vector>
 
 namespace splash {
 struct ModelRequest;
@@ -50,6 +51,8 @@ struct NemoExpertStreaming final {
   uint64_t memoryBytes = 0;
   // Minimum floor retained under pressure (0 -> automatic 85% floorShare).
   uint64_t floorBytes = 0;
+  // Retain demand decode reads in OS file cache outside memoryBytes (--expert-file-cache).
+  bool fileCache = false;
 };
 struct NemoLaneSubmit final {
   uint32_t lane = 0;
@@ -77,6 +80,7 @@ public:
   static constexpr std::array<uint32_t, 5> draftTapLayers = {5u, 21u, 39u, 57u, 72u};
   static constexpr bool imageRowSeparators = true;
   static constexpr uint32_t imagePatchPixels = 14;
+  static constexpr uint32_t streamedPrefillGroupChunks = 4;
   static bool isResidentRoot(const std::filesystem::path &root);
   static bool trunkIsQ8(const std::filesystem::path &directory);
   static std::string_view inspect(const std::filesystem::path &directory, bool vision);
@@ -87,15 +91,18 @@ public:
   static uint64_t minimumExpertMemoryBytes(const std::filesystem::path &directory);
   static uint64_t totalExpertMemoryBytes(const std::filesystem::path &directory);
   static uint64_t nonExpertBytes(const std::filesystem::path &directory, uint32_t context, uint32_t lanes = 1,
-                                 bool quantizeTrunk = false, bool externalDraft = false, bool vision = false);
+                                 bool quantizeTrunk = false, bool externalDraft = false, uint32_t imagePatches = 0,
+                                 bool streamedExperts = false);
   static uint64_t requiredBytes(const std::filesystem::path &directory, uint32_t context, uint32_t lanes = 1,
                                 bool quantizeTrunk = false, uint64_t expertMemoryBytes = 0,
-                                bool externalDraft = false, bool vision = false);
+                                bool externalDraft = false, uint32_t imagePatches = 0);
+  static std::vector<uint32_t> dflashPrefillWarmupRows(const DeviceCapabilities &device, uint32_t maxRows);
   NemoChonk(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context, uint32_t chunk,
             uint32_t imagePatches = 0, uint32_t lanes = 1, bool quantizeTrunk = false,
             NemoExpertStreaming expertStreaming = {},
-            std::optional<std::filesystem::path> draftDirectory = std::nullopt);
+            std::optional<std::filesystem::path> draftDirectory = std::nullopt, uint32_t prefillChunks = 1);
   ~NemoChonk();
+  void preparePipelines();
   WeightMemory &weightMemory() noexcept;
   [[nodiscard]] std::span<ElasticPool *const> pools() noexcept;
   [[nodiscard]] std::optional<ExpertStoreStats> expertStoreStats() const;
@@ -103,7 +110,6 @@ public:
   [[nodiscard]] bool hasPredictor() const noexcept;
   [[nodiscard]] bool hasExternalDraft() const noexcept;
   [[nodiscard]] uint32_t maxProposals() const noexcept;
-  [[nodiscard]] metal::AllocationResult growExpertChunk(const metal::AllocationAdmission &admit);
   uint64_t visionArenaBytes() const noexcept;
   [[nodiscard]] uint32_t lanes() const noexcept;
   [[nodiscard]] uint32_t context() const noexcept;
