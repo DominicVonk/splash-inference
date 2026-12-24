@@ -1004,12 +1004,13 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     step->finish = [this, active = std::move(active), started = step->started,
                     constrainedCycle](std::vector<ModelStepResult> &results) {
       uint32_t cycleRows = 0, cycleTokens = 0;
-      bool cycleFailed = false;
+      bool cycleFailed = false, cycleLookup = false;
       for (const auto &e : active) {
         auto &s = *sequences_.at(e.requestId);
         auto &r = results[e.resultIndex];
         // Every lane verifies its anchor's row and its proposals' rows.
         cycleRows += 1 + e.count;
+        cycleLookup = cycleLookup || e.isLookup;
         if (!e.count) {
           if (e.gpuArgmax) {
             model_.finishStep(e.lane, false);
@@ -1123,7 +1124,10 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
       }
       const auto cycleLanes = static_cast<uint32_t>(active.size());
       const double cycleMilliseconds = awakeMilliseconds() - started;
-      if (costLine_ && !cycleFailed && cycleRows >= cycleLanes && cycleRows <= cycleLanes * CostLine::kBlockRows &&
+      // A prompt-lookup lane verifies copied tokens without the predictor's
+      // draft pass, so its cycle would price predictor depths too cheaply.
+      if (costLine_ && !cycleFailed && !cycleLookup && cycleRows >= cycleLanes &&
+          cycleRows <= cycleLanes * CostLine::kBlockRows &&
           cycleTokens >= cycleLanes && cycleTokens <= cycleRows && cycleMilliseconds > 0.0) {
         costLine_->observe(cycleLanes, constrainedCycle, cycleRows, cycleTokens, cycleMilliseconds);
         if (!constrainedCycle) rowCosts_->observe(cycleLanes, cycleRows, cycleMilliseconds);
