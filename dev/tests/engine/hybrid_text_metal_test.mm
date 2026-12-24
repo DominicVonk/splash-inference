@@ -2840,6 +2840,13 @@ void sizingAndStepScratch(MetalBackend &backend) {
     require(splash::model::ResidentDecoder::workspaceRows(32u, NemoChonk::maximumLanes, streamed) >=
                 NemoChonk::maximumLanes * (1u + NemoChonk::maxExternalProposals),
             "a short context's workspace cannot hold a full decode step");
+  // The file cache's headroom holds the experts one decode round can route:
+  // one lane's 8 rows at 10 routes each, and every expert at 64 lanes.
+  constexpr uint64_t kSlot = LATENT_EXPERT_SLOT_STRIDE;
+  require(splash::model::decodeFileCacheHeadroomBytes(kSlot, NemoChonk::maxDecodeRowsPerLane) == 80u * kSlot &&
+              splash::model::decodeFileCacheHeadroomBytes(
+                  kSlot, NemoChonk::maximumLanes * NemoChonk::maxDecodeRowsPerLane) == 512u * kSlot,
+          "the expert file-cache headroom does not follow the decode round's rows");
 
   // HybridText scratch buffers must release cleanly via StepScratch and restore constants intact.
   const uint64_t before = backend.memoryStats().allocatedBytes;

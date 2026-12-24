@@ -1919,6 +1919,7 @@ struct NemoChonk::Impl final {
         opts.latentWidth = config.text.latentWidth;
         opts.latentHidden = config.text.latentHidden;
         opts.fileCache = expertStreaming.fileCache;
+        opts.decodeRows = numLanes * maxDecodeRowsPerLane;
         opts.checkSources = [src = source] { src->checkUnchanged(); };
         expertStore = std::make_shared<LatentExpertStore>(backend, std::move(streamSources), source, std::move(opts));
         for (auto &l : weights.layers)
@@ -1965,6 +1966,7 @@ struct NemoChonk::Impl final {
         opts.latentWidth = config.text.latentWidth;
         opts.latentHidden = config.text.latentHidden;
         opts.fileCache = expertStreaming.fileCache;
+        opts.decodeRows = numLanes * maxDecodeRowsPerLane;
         opts.checkSources = [owner] {
           owner->target->checkUnchanged();
           if (owner->mtp) owner->mtp->checkUnchanged();

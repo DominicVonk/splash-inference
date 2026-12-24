@@ -74,12 +74,6 @@ static_assert(LatentSlotLayout::forDims(LATENT_WIDTH_FLASH, LATENT_HIDDEN_FLASH)
                   LATENT_EXPERT_SLOT_STRIDE_FOR(LATENT_WIDTH_FLASH, LATENT_HIDDEN_FLASH) &&
               LatentSlotLayout::forDims(LATENT_WIDTH_FLASH, LATENT_HIDDEN_FLASH).ggufExpertBlocks % kPartsPerMatrix == 0u);
 
-// Headroom demanded above the OS file-cache floor before opt-in decode reads
-// use cached file handles (one worst-case 8-lane decode round).
-constexpr uint64_t decodeFileCacheHeadroomBytes(uint64_t slotStride) noexcept {
-  return uint64_t{LATENT_ROUTES} * 8u * slotStride;
-}
-
 uint64_t slotTableBytesFor(uint32_t numLayers) noexcept {
   return uint64_t{numLayers} * LATENT_EXPERTS * sizeof(uint32_t);
 }
@@ -371,7 +365,7 @@ struct LatentExpertStore::Impl final {
   Impl(metal::MetalBackend &b, std::vector<std::vector<PlannedSource>> plannedLayers,
        std::shared_ptr<const void> owner, std::shared_ptr<SsdReaders> ssdReaders,
        std::function<void()> sourceCheck, uint32_t prefillLayerCount, uint32_t aheadMinRows,
-       uint32_t aheadMinDistinct, LatentSlotLayout slotLayout, bool fileCache, ChunkPlan p)
+       uint32_t aheadMinDistinct, LatentSlotLayout slotLayout, bool fileCache, uint32_t decodeRows, ChunkPlan p)
       : backend(b), sourcesOwner(std::move(owner)), readers(std::move(ssdReaders)),
         checkSources(std::move(sourceCheck)), layers(std::move(plannedLayers)),
         numLayers(static_cast<uint32_t>(layers.size())), prefillLayers(prefillLayerCount),
@@ -407,7 +401,7 @@ struct LatentExpertStore::Impl final {
       }
       if (!spans.empty())
         cachedSpans = std::make_unique<CachedSpans>(std::move(spans), TableFileCache::On,
-                                                    expertCacheSampler(decodeFileCacheHeadroomBytes(layout.slotStride)));
+                                                    expertCacheSampler(decodeFileCacheHeadroomBytes(layout.slotStride, decodeRows)));
     }
     scratchMissing.reserve(LATENT_EXPERTS);
     scratchReads.reserve(LATENT_EXPERTS);
@@ -972,7 +966,7 @@ LatentExpertStore::LatentExpertStore(metal::MetalBackend &backend,
       buildChunkPlan(static_cast<uint32_t>(planned.size()), options, layout, backend.capabilities().maxBufferLengthBytes);
   impl_ = std::make_shared<Impl>(backend, std::move(planned), std::move(sourcesOwner), std::move(readers),
                                  std::move(options.checkSources), prefillLayers, aheadMinRows, aheadMinDistinct,
-                                 layout, options.fileCache, std::move(plan));
+                                 layout, options.fileCache, options.decodeRows, std::move(plan));
 }
 
 LatentExpertStore::~LatentExpertStore() = default;
