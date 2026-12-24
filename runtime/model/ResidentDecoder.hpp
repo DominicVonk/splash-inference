@@ -39,6 +39,9 @@ public:
   static uint64_t requiredBytes(const std::filesystem::path &directory, uint32_t context, uint32_t lanes = 1,
                                 bool quantizeTrunk = false, uint64_t expertMemoryBytes = 0,
                                 bool externalDraft = false, uint32_t imagePatches = 0);
+  // Rows the model's workspace holds: a prefill chunk, or a decode step of
+  // every lane with its most verification rows, whichever is more.
+  static uint32_t workspaceRows(uint32_t context, uint32_t lanes, bool streamedExperts) noexcept;
   ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
                   uint32_t imagePatches, uint32_t lanes = 1, bool quantizeTrunk = false,
                   NemoExpertStreaming expertStreaming = {},

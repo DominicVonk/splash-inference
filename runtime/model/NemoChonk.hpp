@@ -9,6 +9,7 @@
 #include "model/WeightSource.hpp"
 #include "ops/PagedKv.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <filesystem>
@@ -79,6 +80,9 @@ public:
   static constexpr uint32_t predictionDepth = 3;
   static constexpr uint32_t firstTextToken = 1000;
   static constexpr uint32_t maxExternalProposals = 7;
+  // The most rows one lane's decode step runs: its token and its proposals.
+  static constexpr uint32_t maxDecodeRowsPerLane =
+      1u + std::max({predictionDepth, maxExternalProposals, SPLASH_DRAFT_PROPOSAL_TOKENS});
   static constexpr std::array<uint32_t, 5> draftTapLayers = {5u, 21u, 39u, 57u, 72u};
   static constexpr bool imageRowSeparators = true;
   static constexpr uint32_t imagePatchPixels = 14;

@@ -1808,6 +1808,7 @@ struct NemoChonk::Impl final {
   ops::HybridText text;
   std::vector<MetalBuffer> chunkStreams;
   static constexpr uint32_t verifyRows = 1 + maxExternalProposals;
+  static_assert(verifyRows == maxDecodeRowsPerLane, "the verify buffers and the decode workspace bound a lane alike");
 
   struct ImageRow {
     uint32_t offset, count;

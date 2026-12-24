@@ -2835,6 +2835,11 @@ void sizingAndStepScratch(MetalBackend &backend) {
               NemoChonk::nonExpertBytes(nano, 131072u, 1u, true, false, 0u, true) +
                   NemoChonk::minimumExpertMemoryBytes(nano),
           "streamed requiredBytes diverged from nonExpertBytes(..., streamedExperts=true)");
+  // A decode step packs every lane, each with its verification rows, however short the context.
+  for (const bool streamed : {false, true})
+    require(splash::model::ResidentDecoder::workspaceRows(32u, NemoChonk::maximumLanes, streamed) >=
+                NemoChonk::maximumLanes * (1u + NemoChonk::maxExternalProposals),
+            "a short context's workspace cannot hold a full decode step");
 
   // HybridText scratch buffers must release cleanly via StepScratch and restore constants intact.
   const uint64_t before = backend.memoryStats().allocatedBytes;

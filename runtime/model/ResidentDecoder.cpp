@@ -540,6 +540,12 @@ uint64_t ResidentDecoder::requiredBytes(const std::filesystem::path &directory, 
                                   imagePatches);
 }
 
+uint32_t ResidentDecoder::workspaceRows(uint32_t context, uint32_t lanes, bool streamedExperts) noexcept {
+  // Decode steps skip the engine's commandRows check, so a short context's
+  // prefill chunk would not bound them.
+  return std::max(prefillChunkRows(context, streamedExperts), lanes * NemoChonk::maxDecodeRowsPerLane);
+}
+
 ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
                                  uint32_t imagePatches, uint32_t lanes, bool quantizeTrunk,
                                  NemoExpertStreaming expertStreaming,
@@ -549,7 +555,7 @@ ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesy
       pages_(NemoChonk::poolPageCount(context, lanes)),
       maxCachedStates_(std::max<uint32_t>(8u, lanes * 2u)),
       liveStates_(std::make_shared<std::atomic<uint32_t>>(0)),
-      model_(backend, directory, context, prefillChunkRows(context, expertStreaming.memoryBytes != 0), imagePatches,
+      model_(backend, directory, context, workspaceRows(context, lanes, expertStreaming.memoryBytes != 0), imagePatches,
              lanes, quantizeTrunk, expertStreaming, std::move(draftDirectory),
              prefillGroupChunks(context, expertStreaming.memoryBytes != 0)),
       laneOwner_(lanes) {
