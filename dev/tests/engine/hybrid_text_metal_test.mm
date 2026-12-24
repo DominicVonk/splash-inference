@@ -1,6 +1,7 @@
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
 #include "metal/Allocation.hpp"
+#include "metal/abi/DeltaProduct.h"
 #include "metal/abi/LatentExperts.h"
 #include "Bfloat16.hpp"
 #include "model/LatentExpertStore.hpp"
@@ -2280,6 +2281,42 @@ void verifyMixedBatch(MetalBackend &backend, const std::filesystem::path &direct
       float maxDiff = 0.0f;
       for (size_t i = 0; i < got.size(); ++i) maxDiff = std::max(maxDiff, std::abs(got[i] - refSingle20[i]));
       require(maxDiff < 0.5f, "multi-lane layer-major prefill logits drifted beyond BF16/m16 rounding tolerance");
+    }
+  }
+
+  // Lane 0 fills chunk 0 and leaves chunk 1 to more one-row lanes than a
+  // delta batch takes (GDP_MAX_BATCH_LANES). Each must match the same lanes
+  // run as one ordinary batch, which takes the same row count's kernels.
+  {
+    constexpr uint32_t kShort = GDP_MAX_BATCH_LANES + 1u;
+    NemoChonk wide(backend, directory, 256, rows, 0, kShort + 1u, true, {expertBytes, expertBytes}, std::nullopt, 3u);
+    wide.preparePipelines();
+    std::vector<uint32_t> fill(rows), pages(kShort + 1u), shortTokens(kShort);
+    for (uint32_t i = 0; i < rows; ++i) fill[i] = 1024u + (i * 31u) % 2000u;
+    std::iota(pages.begin(), pages.end(), 0u);
+    for (uint32_t k = 0; k < kShort; ++k) shortTokens[k] = 1500u + k * 97u;
+    std::vector<NemoChonk::LaneSubmit> batch{{0, fill, true, std::span(pages).subspan(0, 1)}};
+    for (uint32_t k = 0; k < kShort; ++k)
+      batch.push_back({k + 1u, std::span(shortTokens).subspan(k, 1), true, std::span(pages).subspan(k + 1u, 1)});
+
+    for (uint32_t lane = 1; lane <= kShort; ++lane) wide.reset(true, lane);
+    static_cast<void>(wide.submitBatch(std::span(batch).subspan(1), {}, NemoChonk::Phase::Prefill).wait());
+    std::vector<std::vector<float>> batched;
+    for (uint32_t k = 0; k < kShort; ++k) {
+      wide.finishStep(k + 1u, true);
+      batched.emplace_back(wide.logits(k + 1u).begin(), wide.logits(k + 1u).end());
+    }
+    for (uint32_t lane = 0; lane <= kShort; ++lane) wide.reset(true, lane);
+    static_cast<void>(wide.submitBatch(batch, {}, NemoChonk::Phase::Prefill).wait());
+    for (uint32_t lane = 0; lane <= kShort; ++lane) wide.finishStep(lane, true);
+    for (uint32_t k = 0; k < kShort; ++k) {
+      const auto got = wide.logits(k + 1u);
+      require(std::ranges::max_element(got) - got.begin() ==
+                  std::ranges::max_element(batched[k]) - batched[k].begin(),
+              "a short lane past the first delta batch diverged from the same lanes batched");
+      float maxDiff = 0.0f;
+      for (size_t i = 0; i < got.size(); ++i) maxDiff = std::max(maxDiff, std::abs(got[i] - batched[k][i]));
+      require(maxDiff < 0.5f, "a short lane past the first delta batch drifted beyond BF16 rounding tolerance");
     }
   }
 }

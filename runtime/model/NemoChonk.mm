@@ -2962,14 +2962,17 @@ struct NemoChonk::Impl final {
                 chunk.parts.size() > 1 &&
                 std::ranges::all_of(chunk.parts, [](const ChunkPart &p) { return p.rows <= 8; });
             if (canBatchDelta) {
-              std::array<ops::DeltaBatchLane, 8> deltaLanes{};
-              for (size_t i = 0; i < chunk.parts.size(); ++i) {
-                auto &L = lanes[chunk.parts[i].lane];
-                deltaLanes[i] = {&L.states.at(layerStateIndex), chunk.parts[i].rowOffset, chunk.parts[i].rows, false};
+              for (size_t first = 0; first < chunk.parts.size(); first += GDP_MAX_BATCH_LANES) {
+                const size_t count = std::min<size_t>(GDP_MAX_BATCH_LANES, chunk.parts.size() - first);
+                std::array<ops::DeltaBatchLane, GDP_MAX_BATCH_LANES> deltaLanes{};
+                for (size_t i = 0; i < count; ++i) {
+                  const auto &part = chunk.parts[first + i];
+                  auto &L = lanes[part.lane];
+                  deltaLanes[i] = {&L.states.at(layerStateIndex), part.rowOffset, part.rows, false};
+                }
+                ops::DeltaProduct::addBatch(graph, d->weights, {deltaLanes.data(), count}, sliceDelta(0, chunk.rows),
+                                            chunk.rows, config.text.gdpHeads, config.decayLowerBound);
               }
-              ops::DeltaProduct::addBatch(graph, d->weights, {deltaLanes.data(), chunk.parts.size()},
-                                          sliceDelta(0, chunk.rows), chunk.rows, config.text.gdpHeads,
-                                          config.decayLowerBound);
             } else {
               for (const auto &part : chunk.parts) {
                 auto &L = lanes[part.lane];
