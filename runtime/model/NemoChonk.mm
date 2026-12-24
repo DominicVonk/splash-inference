@@ -2616,6 +2616,12 @@ struct NemoChonk::Impl final {
     if (q8Unpack && q8Unpack != q8Wide && capacity >= 2048u)
       text.project(graph, *q8Unpack, text.input, text.delta.packed, 2048u, false);
     text.project(graph, weights.output, batchReadout, batchLogits, 1u, true);
+    // A verify past 8 rows takes the head's FP32 tiles, the 16-row one from 9
+    // rows and the 64-row one from 128, when that many verify rows fit.
+    if (weights.output.isQ8())
+      for (const uint32_t rows : {9u, 128u})
+        if (rows <= numLanes * verifyRows && rows <= capacity)
+          text.project(graph, weights.output, draftHidden, batchLogits, rows, true);
 
     for (uint32_t r = 1; r <= maxSmallRows; ++r) {
       if (gateDownMat)
