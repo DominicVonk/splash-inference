@@ -1753,13 +1753,13 @@ uint64_t NemoChonk::nonExpertBytes(uint32_t context, uint32_t lanes, NemoLayout 
   const uint64_t visionBytes =
       imagePatches ? ((3200ULL << 20) + ops::Pixtral::plannedArenaBytes(imagePatches)) : 0ULL;
   const uint64_t base = (layout.q8Trunk ? (6272ULL << 20) : (11520ULL << 20)) + visionBytes;
-  const uint64_t scoresBytes = uint64_t{64} * context * 4;
+  const uint32_t chunkRows = std::clamp(context, 32u, 4096u);
+  const uint64_t scoresBytes = ops::HybridText::scoreBytes(chunkRows, context, layout.int8Activations);
   // HybridText falls back to a standalone scores_ allocation when scores_ cannot
   // fit past the sparse attention views inside expertHidden_ (~150 MiB at 4096 rows).
   const uint64_t longContextScratch = scoresBytes > (150ULL << 20) ? scoresBytes : 0ULL;
   const uint64_t extraLanes = uint64_t{lanes - 1} * (224ULL << 20);
   const uint64_t draftExtra = externalDraft ? ((1280ULL << 20) + uint64_t{lanes} * (64ULL << 20)) : 0;
-  const uint32_t chunkRows = std::clamp(context, 32u, 4096u);
   const uint32_t groupChunks =
       streamedExperts
           ? std::max<uint32_t>(1u, std::min<uint32_t>(streamedPrefillGroupChunks, (context + chunkRows - 1u) / chunkRows))
@@ -2303,27 +2303,27 @@ struct NemoChonk::Impl final {
 
     const uint64_t positions = uint64_t{poolPages} * kv::kPageTokens;
     const uint64_t indexScaleBytes = positions * ops::SparseHistory::indexScaleBytes(int8Activations);
+    const uint64_t kvBytes = positions * SPARSE_MQA_WIDTH;
+    const uint64_t scaleBytes = positions * ops::SparseHistory::q8ScaleBytes;
+    if (kvBytes > backend.capabilities().maxBufferLengthBytes)
+      throw std::invalid_argument("NemoChonk KV pool exceeds device maxBufferLength");
     // Keep KV history outside WeightImages so its lifetime follows the KV
     // pool extent (released via ResidentDecoder::releaseExtent when idle).
     auto cache = [&](const char *name, uint64_t size) {
       return shared(backend, size, name);
     };
+    auto pushLayer = [&](const char *kName, const char *ksName, const char *vName, const char *vsName,
+                         const char *iName, const char *isName) {
+      history.push_back({cache(kName, kvBytes), cache(ksName, scaleBytes), cache(vName, kvBytes), cache(vsName, scaleBytes),
+                         cache(iName, positions * SPARSE_INDEX_WIDTH), cache(isName, indexScaleBytes)});
+    };
     const size_t targetSparse = static_cast<size_t>(std::ranges::count(kLayers, '*'));
     for (size_t i = 0; i < targetSparse; ++i)
-      history.push_back({cache("sparse keys", positions * SPARSE_MQA_WIDTH),
-                         cache("sparse key scales", positions * (SPARSE_MQA_WIDTH / 128u)),
-                         cache("sparse values", positions * SPARSE_MQA_WIDTH),
-                         cache("sparse value scales", positions * (SPARSE_MQA_WIDTH / 128u)),
-                         cache("index keys", positions * SPARSE_INDEX_WIDTH),
-                         cache("index scales", indexScaleBytes)});
-    if (hasPredictor) {
-      history.push_back({cache("predictor keys", positions * SPARSE_MQA_WIDTH),
-                         cache("predictor key scales", positions * (SPARSE_MQA_WIDTH / 128u)),
-                         cache("predictor values", positions * SPARSE_MQA_WIDTH),
-                         cache("predictor value scales", positions * (SPARSE_MQA_WIDTH / 128u)),
-                         cache("predictor index", positions * SPARSE_INDEX_WIDTH),
-                         cache("predictor index scales", indexScaleBytes)});
-    }
+      pushLayer("sparse keys", "sparse key scales", "sparse values", "sparse value scales", "index keys",
+                "index scales");
+    if (hasPredictor)
+      pushLayer("predictor keys", "predictor key scales", "predictor values", "predictor value scales",
+                "predictor index", "predictor index scales");
 
     // Collect every non-KV base buffer (excluding aliases/views) so idle and
     // POST /v1/memory/release free all workspace scratch alongside WeightImages.
@@ -2720,33 +2720,25 @@ struct NemoChonk::Impl final {
       }
     }
 
-    // Sparse attention and SparseSelect (dense, split MQA, unsharded & sharded top-k, batched).
-    if (sampleSparse && !history.empty()) {
-      auto prepAttn = [&](uint32_t pos, uint32_t rows) {
-        if (rows <= capacity && uint64_t{pos} + rows <= context)
-          text.attention(graph, *sampleSparse, history[0], pos, rows, ops::SparsePass::Target);
-      };
-      prepAttn(0u, 1u);
-      prepAttn(SPARSE_MQA_SPLIT_KEYS, 1u);
-      prepAttn(SPARSE_KEYS, 1u);
-      prepAttn(SPARSE_KEYS, 2u);
-      prepAttn(SPARSE_KEYS, 16u);
-      prepAttn(8192u, 1u);
-      // Compile the batch variants even on a single-lane INT8 startup.
-      // This graph is never submitted, so both lanes can name one page table.
-      if (capacity >= 2u && (numLanes > 1u || text.int8Activations())) {
-        auto prepAttnBatch = [&](uint32_t pos) {
-          if (uint64_t{pos} + 1u > context) return;
-          const std::array<ops::AttentionLane, 2> two{
-              ops::AttentionLane{0u, 1u, pos, lanes[0].pages},
-              ops::AttentionLane{1u, 1u, pos, lanes[numLanes > 1u ? 1u : 0u].pages},
-          };
-          text.attention(graph, *sampleSparse, history[0], two, ops::SparsePass::Target);
+    // Prepare split and unsplit attention, including the short-context batch path.
+    auto prepMqa = [&](const ops::SparseWeights &s, const ops::SparseHistory &cache, ops::SparsePass pass) {
+      const bool batch = capacity >= 2u && (numLanes > 1u || text.int8Activations());
+      for (const uint32_t pos : {0u, SPARSE_MQA_SPLIT_KEYS, SPARSE_KEYS, 8192u}) {
+        if (pos >= context) break;
+        // This graph never runs, so both lanes can name one page table.
+        const std::array<ops::AttentionLane, 2> two{
+            ops::AttentionLane{0u, 1u, pos, lanes[0].pages},
+            ops::AttentionLane{1u, 1u, pos, lanes[numLanes > 1u ? 1u : 0u].pages},
         };
-        prepAttnBatch(0u);
-        prepAttnBatch(SPARSE_KEYS);
-        prepAttnBatch(8192u);
+        text.attention(graph, s, cache, {two.data(), 1}, pass);
+        if (batch) text.attention(graph, s, cache, two, pass);
       }
+    };
+    if (sampleSparse && !history.empty()) {
+      prepMqa(*sampleSparse, history.front(), ops::SparsePass::Target);
+      for (const uint32_t rows : {2u, SPARSE_LITETOPK_MIN_ROWS})
+        if (rows <= capacity && SPARSE_KEYS + rows <= context)
+          text.attention(graph, *sampleSparse, history.front(), SPARSE_KEYS, rows);
     }
 
     // Head argmax, logits argmax/filter, row copy, and row gather.
@@ -2767,7 +2759,8 @@ struct NemoChonk::Impl final {
                         1u);
       const ops::AttentionLane predLane{0u, 1u, 0u, lanes[0].pages};
       text.predict(graph, weights.predictor, history.back(), mtpCacheTokens, weights.embedding, mtpCacheHidden,
-                   {&predLane, 1}, true);
+                   {&predLane, 1}, false);
+      prepMqa(weights.predictor.attention, history.back(), ops::SparsePass::Prediction);
     }
 
     // External DFlash2 draft kernels (context prefill/rebuild + decode for 1..numLanes).
@@ -4044,9 +4037,9 @@ void NemoChonk::finishStep(uint32_t laneIndex, bool copyLogits) {
 
 uint64_t NemoChonk::pageBytes(NemoLayout layout) {
   const uint64_t targetLayers = static_cast<uint64_t>(std::ranges::count(kLayers, '*'));
-  const uint64_t layerBytes = 2 * (SPARSE_MQA_WIDTH + SPARSE_MQA_WIDTH / 128u) +
-                              SPARSE_INDEX_WIDTH + ops::SparseHistory::indexScaleBytes(layout.int8Activations);
-  return kv::kPageTokens * (targetLayers + layout.hasPredictor) * layerBytes;
+  const uint64_t indexBytes = SPARSE_INDEX_WIDTH + ops::SparseHistory::indexScaleBytes(layout.int8Activations);
+  constexpr uint64_t kvBytes = 2u * (SPARSE_MQA_WIDTH + ops::SparseHistory::q8ScaleBytes);
+  return kv::kPageTokens * (targetLayers + layout.hasPredictor) * (kvBytes + indexBytes);
 }
 
 uint64_t NemoChonk::kvPageBytes() const noexcept {

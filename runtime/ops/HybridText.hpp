@@ -2,6 +2,7 @@
 
 #include "metal/CommandGraph.hpp"
 #include "metal/abi/LatentExperts.h"
+#include "metal/abi/SparseSelect.h"
 #include "ops/DeltaProduct.hpp"
 #include "ops/DenseLinear.hpp"
 
@@ -100,6 +101,8 @@ enum class SparsePass { Target, Prediction, PredictionCache };
 enum class TextEpilogue { None, Relu2, Add };
 
 struct SparseHistory final {
+  // One half-precision scale per group of 128 Q8 channels.
+  static constexpr uint32_t q8ScaleBytes = SPARSE_MQA_WIDTH / 128u * 2u;
   static constexpr uint32_t indexScaleBytes(bool int8) noexcept { return int8 ? 2u : 1u; }
 
   metal::MetalBuffer keys, keyScales;
@@ -113,6 +116,7 @@ struct SparseHistory final {
 class HybridText final {
 public:
   HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t context, bool int8Activations = false);
+  static uint64_t scoreBytes(uint32_t rows, uint32_t context, bool int8Index) noexcept;
   [[nodiscard]] bool int8Activations() const noexcept { return int8Activations_; }
   [[nodiscard]] std::span<const metal::MetalBuffer> scratchBuffers() const noexcept { return scratch_; }
   void initializeConstants() const noexcept;
