@@ -1,11 +1,16 @@
+#include "Bfloat16.hpp"
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
+#include "engine/Cache.hpp"
+#include "engine/KvPool.hpp"
 #include "metal/Allocation.hpp"
 #include "metal/abi/DeltaProduct.h"
 #include "metal/abi/LatentExperts.h"
-#include "Bfloat16.hpp"
+#include "model/DFlashDraft.hpp"
+#include "model/GgufPreparation.hpp"
 #include "model/LatentExpertStore.hpp"
 #include "model/NemoChonk.hpp"
+#include "model/NemoMlx.hpp"
 #include "model/ResidentDecoder.hpp"
 #include "model/StepScratch.hpp"
 #include "model/WeightSource.hpp"
@@ -33,6 +38,7 @@ namespace {
 
 using namespace splash::test;
 using namespace splash::metal;
+using splash::ops::SparseHistory;
 using splash::roundBfloat16;
 using splash::widenBfloat16;
 
@@ -44,9 +50,164 @@ MetalBuffer zeros(MetalBackend &backend, uint64_t bytes) {
 
 uint16_t *bits(MetalBuffer b) { return static_cast<uint16_t *>(b.contents()); }
 
+// Slice a projection across a 64-element boundary, including a product that
+// rounds differently if the bias is added before the BF16 multiply rounds.
+void nanoMlxDense() {
+  using splash::model::SourceTensor;
+  std::array<uint8_t, 128> codes{};
+  for (size_t i = 0; i < codes.size(); ++i) codes[i] = static_cast<uint8_t>(i + 128);
+  std::array<uint16_t, 2> scales = {roundBfloat16(0.0031F), roundBfloat16(0.0123F)};
+  std::array<uint16_t, 2> biases = {roundBfloat16(-0.413F), roundBfloat16(-1.65F)};
+  auto memory = [](const auto &values) {
+    SourceTensor t;
+    t.bytes = sizeof(values);
+    t.unpack = [&values](uint64_t at, std::span<uint8_t> dst) {
+      std::memcpy(dst.data(), reinterpret_cast<const uint8_t *>(values.data()) + at, dst.size());
+    };
+    return t;
+  };
+  std::array<uint16_t, 97> result;
+  auto bytes = std::span<uint8_t>(reinterpret_cast<uint8_t *>(result.data()), sizeof(result));
+  splash::model::NemoMlx::unpack8(memory(codes), memory(scales), memory(biases), 27, bytes);
+  for (size_t i = 0; i < result.size(); ++i) {
+    const auto source = i + 27;
+    const auto group = source / 64;
+    const auto product = roundBfloat16(widenBfloat16(scales[group]) * codes[source]);
+    require(result[i] == roundBfloat16(widenBfloat16(product) + widenBfloat16(biases[group])),
+            "MLX projection changed group alignment or BF16 rounding");
+  }
+  // Confirm QuantizedFloat16 repacking reads unpacked MLX views (used for DFlash2 output-draft.bin).
+  {
+    SourceTensor view;
+    view.bytes = 128 * 2;
+    view.unpack = [c = memory(codes), s = memory(scales), b = memory(biases)](uint64_t at, std::span<uint8_t> dst) {
+      splash::model::NemoMlx::unpack8(c, s, b, at / 2, dst);
+    };
+    std::array<uint16_t, 128> plain{};
+    view.read(0, {reinterpret_cast<uint8_t *>(plain.data()), sizeof(plain)});
+    SourceTensor plainView;
+    plainView.bytes = sizeof(plain);
+    plainView.unpack = [&plain](uint64_t at, std::span<uint8_t> dst) {
+      std::memcpy(dst.data(), reinterpret_cast<const uint8_t *>(plain.data()) + at, dst.size());
+    };
+    const auto &fmt = kQuantFormats[GGUF_FMT_AF4G64];
+    const uint64_t rowBytes = splash::model::ggufRowBytes(fmt, 64);
+    const auto makeRepack = [&](const SourceTensor &src) {
+      splash::model::gguf::Repack r{.format = GGUF_FMT_AF4G64, .rows = 2, .columns = 64};
+      r.sources.push_back({.name = "output",
+                           .type = fmt.ggml_type,
+                           .rows = 2,
+                           .rowBytes = rowBytes,
+                           .safetensors = {.codes = &src},
+                           .origin = splash::model::gguf::RowOrigin::QuantizedFloat16,
+                           .fileType = splash::model::ggml::kBF16,
+                           .fileRowBytes = 64 * 2});
+      return r;
+    };
+    std::vector<uint8_t> viaUnpack(2 * rowBytes), viaPlain(2 * rowBytes);
+    splash::model::readRepackRows(makeRepack(view), 0, 2, viaUnpack.data());
+    splash::model::readRepackRows(makeRepack(plainView), 0, 2, viaPlain.data());
+    require(viaUnpack == viaPlain, "QuantizedFloat16 repack diverged on unpacked MLX view");
+  }
+}
+
+// Check both shapes, repeated routes and multiple tokens. Scale and bias
+// vary across group boundaries. Products are dyadic so reduction order cannot
+// change the reference sum.
+void affineExperts(MetalBackend &backend, bool expand) {
+  // Five route counts reach all five tile sizes and a partial second tile.
+  constexpr uint32_t rows = 16, count = rows * LATENT_ROUTES, experts = 5;
+  constexpr uint32_t runs[experts] = {5, 12, 26, 42, 75};
+  static_assert(std::accumulate(std::begin(runs), std::end(runs), 0u) == count);
+  constexpr size_t perExpert = LATENT_WIDTH * LATENT_HIDDEN;
+  constexpr size_t biasOffset = size_t{LATENT_EXPERTS} * perExpert / 64;
+  const uint32_t inner = expand ? LATENT_WIDTH : LATENT_HIDDEN;
+  const uint32_t outer = expand ? LATENT_HIDDEN : LATENT_WIDTH;
+  const auto codes = sharedBuffer(backend, perExpert * experts / 4);
+  const auto affine = sharedBuffer(backend, (biasOffset + experts * perExpert / 64) * 2);
+  const auto ids = sharedBuffer(backend, count * 4);
+  const auto x = sharedBuffer(backend, (expand ? rows : count) * inner * 2);
+  const auto out = sharedBuffer(backend, (count * outer + 16) * 2);
+  auto *packed = static_cast<uint8_t *>(codes.contents());
+  auto *routes = static_cast<uint32_t *>(ids.contents());
+  std::mt19937 rng(9216);
+  for (size_t i = 0; i < perExpert * experts / 4; ++i) packed[i] = static_cast<uint8_t>(rng());
+  for (size_t i = 0; i < perExpert * experts / 64; ++i) {
+    bits(affine)[i] = roundBfloat16(float(1 + i % 4) / 32);
+    bits(affine)[biasOffset + i] = roundBfloat16(-float(i % 7) / 32);
+  }
+  auto *next = routes;
+  for (uint32_t i = 0; i < experts; ++i) next = std::fill_n(next, runs[i], i);
+  std::shuffle(routes, routes + count, rng);
+  for (uint32_t i = 0; i < (expand ? rows : count) * inner; ++i)
+    bits(x)[i] = roundBfloat16(float(int(rng() % 15) - 7) / 16);
+  std::fill_n(bits(out) + count * outer, 16, uint16_t{0xaaaa});
+  CommandGraph graph;
+  graph.add(expand ? "latent_expand_af2g64" : "latent_contract_af2g64", {x, codes, affine, ids, out},
+            {outer / 16, count, 1});
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  for (uint32_t r = 0; r < count; ++r) {
+    const auto base = (expand ? r / LATENT_ROUTES : r) * inner;
+    for (uint32_t c : {0u, 1u, 15u, 16u, outer / 2, outer - 1}) {
+      float expected = 0;
+      for (uint32_t pos = 0; pos < inner; ++pos) {
+        const size_t i = routes[r] * perExpert + c * inner + pos;
+        const auto v = (packed[i / 4] >> (2 * (i % 4))) & 3;
+        const float w = v * widenBfloat16(bits(affine)[i / 64]) + widenBfloat16(bits(affine)[biasOffset + i / 64]);
+        expected += w * widenBfloat16(bits(x)[base + pos]);
+      }
+      if (expand) {
+        const auto h = 16.0F * std::tanh(std::max(0.0F, widenBfloat16(roundBfloat16(expected))) / 16.0F);
+        expected = h * h;
+      }
+      const auto actual = widenBfloat16(bits(out)[r * outer + c]);
+      require(std::abs(actual - widenBfloat16(roundBfloat16(expected))) <= (expand ? 0.001F : 0.0F),
+              "2-bit affine expert differs from scalar reference");
+    }
+  }
+  require(
+      std::all_of(bits(out) + count * outer, bits(out) + count * outer + 16, [](uint16_t n) { return n == 0xaaaa; }),
+      "affine projection overwrote output");
+  // The prefill variant reads rows in grouped order. Expansion writes in
+  // that order; contraction must restore the original route order.
+  constexpr uint32_t tileCount = count / 64 + LATENT_EXPERTS;
+  const auto grouped = sharedBuffer(backend, count * 4);
+  const auto desc = sharedBuffer(backend, (2 + tileCount) * 16);
+  const auto sortedInput = zeros(backend, (count + 64) * inner * 2);
+  const auto batch = sharedBuffer(backend, (count + 64) * outer * 2);
+  struct GroupParams {
+    uint32_t n, rows, x, y;
+  };
+  CommandGraph order;
+  order.add("latent_group", {ids, grouped, desc},
+            GroupParams{count, 64, LATENT_HIDDEN / LATENT_EXPAND_TILE, LATENT_WIDTH / LATENT_CONTRACT_TILE}, {1, 1, 1},
+            {LATENT_EXPERTS, 1, 1});
+  static_cast<void>(backend.submitCommandAsync(order.dispatches()).wait());
+  const auto *permutation = static_cast<const uint32_t *>(grouped.contents());
+  for (uint32_t i = 0; i < count; ++i) {
+    const auto slot = expand ? permutation[i] / LATENT_ROUTES : permutation[i];
+    std::copy_n(bits(x) + slot * inner, inner, bits(sortedInput) + i * inner);
+  }
+  constexpr uint32_t up = LATENT_EXPAND_TILE, down = LATENT_CONTRACT_TILE;
+  const uint32_t tile = expand ? up : down;
+  CommandGraph prefill;
+  prefill.add(expand ? "latent_expand_batch_af2g64" : "latent_contract_batch_af2g64",
+              {sortedInput, codes, affine, grouped, desc, batch}, {outer / tile, tileCount, 1},
+              IndirectGrid{desc, expand ? 0u : 16u}, {tile, 1, 1});
+  std::fill_n(bits(batch) + count * outer, 64 * outer, uint16_t{0xaaaa});
+  static_cast<void>(backend.submitCommandAsync(prefill.dispatches()).wait());
+  require(std::all_of(bits(batch) + count * outer, bits(batch) + (count + 64) * outer,
+                      [](uint16_t n) { return n == 0xaaaa; }),
+          "2-bit prefill wrote beyond the last route");
+  for (uint32_t i = 0; i < count; ++i) {
+    const auto *ref = bits(out) + (expand ? permutation[i] : i) * outer;
+    require(std::equal(ref, ref + outer, bits(batch) + i * outer), "2-bit prefill routed a row incorrectly");
+  }
+}
+
 // The last dense row and nine sparse rows span two pages. Only the newest
 // key and token zero carry nonzero values. A future key must never win.
-void pagedAttention(MetalBackend &backend) {
+void pagedAttention(MetalBackend &backend, bool int8Index) {
   constexpr uint32_t first = SPARSE_KEYS - 1, rows = 10, end = first + rows;
   constexpr uint32_t page = SPLASH_TARGET_KV_BLOCK_TOKENS;
   constexpr uint32_t count = (end + page - 1) / page;
@@ -58,7 +219,7 @@ void pagedAttention(MetalBackend &backend) {
   const auto indexQ = zeros(backend, rows * SPARSE_INDEX_HEADS * index * 2);
   const auto heads = zeros(backend, rows * SPARSE_INDEX_HEADS * 2);
   const auto indexK = zeros(backend, count * page * index);
-  const auto indexScales = zeros(backend, count * page);
+  const auto indexScales = zeros(backend, count * page * SparseHistory::indexScaleBytes(int8Index));
   const auto keys = zeros(backend, count * page * width);
   const auto keyScales = zeros(backend, count * page * (width / 128u));
   const auto values = zeros(backend, count * page * width);
@@ -87,8 +248,9 @@ void pagedAttention(MetalBackend &backend) {
   }
   CommandGraph graph;
   auto quantizeAt = [&](MetalBuffer x, MetalBuffer codes, MetalBuffer scales, uint32_t pos, uint32_t n, uint32_t dim) {
-    graph.add("sparse_quantize_fp8", {x, codes, scales, pages}, SparseRows{pos, n, dim, 1, 0, 0},
-              {n * dim / 128, 1, 1}, {128, 1, 1});
+    const bool i8 = int8Index && dim == index;
+    graph.add(i8 ? "quantize_index_k" : "sparse_quantize_fp8", {x, codes, scales, pages},
+              SparseRows{pos, n, dim, 1, 0, 0}, {n * dim / 128, 1, 1}, {i8 ? 32u : 128u, 1, 1});
   };
   quantizeAt(initK, keys, keyScales, 0, 1, width);
   quantizeAt(initV, values, valueScales, 0, 1, width);
@@ -98,7 +260,8 @@ void pagedAttention(MetalBackend &backend) {
   quantizeAt(freshIndex, indexK, indexScales, first, rows, index);
 
   const SparseRows range{first, rows, end, 1, SPARSE_QUERY_HEADS, 0};
-  graph.add("sparse_token_scores_decode", {indexQ, indexK, indexScales, heads, scores, pages}, range,
+  graph.add(int8Index ? "sparse_token_scores_decode_i8" : "sparse_token_scores_decode",
+            {indexQ, indexK, indexScales, heads, scores, pages}, range,
             {(end + 63) / 64, (rows + 3) / 4, 1}, {128, 1, 1});
   splash::ops::SparseSelect::add(graph, scores, positions, rows, {first, end, SPARSE_KEYS, 1, 0});
   graph.add("sparse_mqa_fp8", {q, keys, keyScales, values, valueScales, positions, out, pages}, range,
@@ -155,10 +318,78 @@ void pagedAttention(MetalBackend &backend) {
   static_cast<void>(backend.submitCommandAsync(scoreGraph.dispatches()).wait());
   const auto *sp = static_cast<const float *>(pPrefill.contents());
   const auto *sd = static_cast<const float *>(pDecode.contents());
-  for (uint32_t r = 0; r < prefillRows; ++r)
+  for (uint32_t r = 0; r < prefillRows; ++r) {
     for (uint32_t k = 0; k <= (prefillKeys - prefillRows) + r; ++k)
       require(std::abs(sp[r * prefillKeys + k] - sd[r * prefillKeys + k]) <= 1e-3F,
               "prefill and decode FP8 indexer scores differ");
+  }
+  if (!int8Index) return;
+
+  // A partial last tile, reversed pages and the MTP shift exercise both
+  // page crossings in each 64-key tile. Include an all-zero key and head.
+  constexpr uint32_t n = prefillRows - 3, length = prefillKeys - 1;
+  std::fill_n(bits(pRawK), index, 0);
+  std::fill_n(bits(pQ), index, 0);
+  const auto ks = sharedBuffer(backend, prefillKeys * sizeof(_Float16));
+  const auto q8 = sharedBuffer(backend, n * SPARSE_INDEX_HEADS * index);
+  const auto qs = sharedBuffer(backend, n * SPARSE_INDEX_HEADS * sizeof(float));
+  CommandGraph i8;
+  i8.add("quantize_index_k", {pRawK, pK, ks, pPages}, SparseRows{0, length, index, 1, 0, 1},
+         {length, 1, 1}, {32, 1, 1});
+  i8.add("quantize_index_q", {pQ, q8, qs}, {n * SPARSE_INDEX_HEADS, 1, 1}, {32, 1, 1});
+  i8.add("score_i8_64", {q8, pK, ks, pH, pPrefill, pPages}, SparseRows{length - n, n, length, 1, SPARSE_QUERY_HEADS, 1},
+         {(length + 63) / 64, (n + 15) / 16, 1}, {128, 1, 1});
+  i8.alsoBind(qs);
+  static_cast<void>(backend.submitCommandAsync(i8.dispatches()).wait());
+
+  const auto *qc = static_cast<const int8_t *>(q8.contents());
+  const auto *kc = static_cast<const int8_t *>(pK.contents());
+  const auto *qScale = static_cast<const float *>(qs.contents());
+  const auto *kScale = static_cast<const _Float16 *>(ks.contents());
+  const auto slot = [&](uint32_t pos) { return (prefillPages - 1 - (pos + 1) / page) * page + (pos + 1) % page; };
+  const auto checkVector = [&](const uint16_t *src, const int8_t *codes, float scale) {
+    float peak = 0;
+    for (uint32_t j = 0; j < index; ++j) peak = std::max(peak, std::abs(widenBfloat16(src[j])));
+    require(std::abs(127 * scale - peak) <= peak * 0.0005F, "incorrect INT8 index scale");
+    for (uint32_t j = 0; j < index; ++j)
+      require(std::abs(codes[j] - (scale ? widenBfloat16(src[j]) / scale : 0.0F)) <= 0.5001F,
+              "incorrect signed INT8 index code");
+  };
+  for (uint32_t h = 0; h < n * SPARSE_INDEX_HEADS; ++h)
+    checkVector(bits(pQ) + h * index, qc + h * index, qScale[h]);
+  for (uint32_t k = 0; k < length; ++k)
+    checkVector(bits(pRawK) + k * index, kc + slot(k) * index, kScale[slot(k)]);
+  for (uint32_t r = 0; r < n; ++r) {
+    for (uint32_t k = 0; k <= length - n + r; ++k) {
+      float expected = 0;
+      for (uint32_t h = r * SPARSE_INDEX_HEADS; h < (r + 1) * SPARSE_INDEX_HEADS; ++h) {
+        int dot = 0;
+        for (uint32_t j = 0; j < index; ++j) dot += qc[h * index + j] * kc[slot(k) * index + j];
+        expected += std::max(0, dot) * qScale[h] * widenBfloat16(bits(pH)[h]);
+      }
+      expected *= float(kScale[slot(k)]) / std::sqrt(float(SPARSE_INDEX_HEADS * index));
+      require(std::abs(sp[r * length + k] - expected) < 1e-5F, "incorrect paged INT8 prefill score");
+    }
+  }
+
+  // A tiny BF16 row must quantize to zero. A large key must keep a finite FP16 scale.
+  std::fill_n(bits(pQ), index, roundBfloat16(0x1p-100f));
+  std::fill_n(bits(pRawK), index, roundBfloat16(0x1p+24f));
+  std::fill_n(bits(pRawK) + index, index, roundBfloat16(0x1p-100f));
+  std::fill_n(bits(pQ) + index, LATENT_WIDTH, roundBfloat16(0x1p-124f));
+  CommandGraph extremes;
+  extremes.add("quantize_index_q", {pQ, q8, qs}, {1, 1, 1}, {32, 1, 1});
+  extremes.add("quantize_index_k", {pRawK, pK, ks, pPages}, SparseRows{0, 2, index, 1, 0, 1}, {2, 1, 1}, {32, 1, 1});
+  extremes.add("latent_quantize_x", {backend.view(pQ, index * 2, LATENT_WIDTH * 2),
+                                     backend.view(q8, index, LATENT_WIDTH), backend.view(qs, 4, 4)},
+               {1, 1, 1}, {32, 1, 1});
+  static_cast<void>(backend.submitCommandAsync(extremes.dispatches()).wait());
+  require(qScale[0] == 0 && qScale[1] == 0 &&
+              std::all_of(qc, qc + index + LATENT_WIDTH, [](auto code) { return code == 0; }),
+          "tiny INT8 activation was not cleared");
+  require(kScale[slot(0)] == 65504 && kc[slot(0) * index] == 127 && kScale[slot(1)] == 0 &&
+              kc[slot(1) * index] == 0,
+          "INT8 key scale exceeded the FP16 range");
 }
 
 // Compare the batched and one-row projections with different routes per
@@ -326,7 +557,7 @@ void groupedExperts(MetalBackend &backend) {
 
 // A long projection and two shorter ones must round the same non-power-of-two
 // scales identically. The last row tile is partial and delta's output is live.
-void q8Prefill(MetalBackend &backend) {
+void q8Prefill(MetalBackend &backend, bool int8Activations) {
   constexpr uint32_t rows = 2079, inputs = GDP_OUTPUT, outputs = 384, split = 1024;
   const auto padded = splash::ops::DenseLinear::paddedRows(rows);
   const auto codes = sharedBuffer(backend, outputs * inputs);
@@ -354,7 +585,7 @@ void q8Prefill(MetalBackend &backend) {
 
   // A larger context leaves the score tile using the expansion's scratch.
   for (uint32_t context : {8192u, 458752u}) {
-    splash::ops::HybridText text(backend, rows, context);
+    splash::ops::HybridText text(backend, rows, context, int8Activations);
     auto *x = bits(text.delta.output);
     for (uint32_t i = 0; i < padded * inputs; ++i)
       x[i] = roundBfloat16(float(int(rng() % 2048) - 1024) / 1024);
@@ -467,6 +698,38 @@ void projectionsAndArgmax(MetalBackend &backend) {
           static_cast<void>(backend.submitCommandAsync(sg.dispatches()).wait());
           require(*static_cast<const uint32_t *>(qWinner.contents()) < outputs,
                   "draft Q4 Gumbel-max produced invalid token");
+        }
+      }
+    }
+  }
+  // HybridText::project BF16 dispatch across Apple9 and Apple10+ row classes
+  // (16-row 2-lane verify head, 37-row and 74-row multi-tile router prefill).
+  {
+    constexpr uint32_t inputs = 128, outputs = 192;
+    splash::ops::HybridText text(backend, 128, 256);
+    const auto w = sharedBuffer(backend, outputs * inputs * 2);
+    for (uint32_t i = 0; i < outputs * inputs; ++i) bits(w)[i] = roundBfloat16(float(int(rng() % 17) - 8) / 8.0F);
+    const splash::ops::TextMatrix mat{w, outputs, inputs};
+    for (const uint32_t rows : {16u, 37u, 74u}) {
+      const uint32_t padded = splash::ops::DenseLinear::paddedRows(rows);
+      const auto x = sharedBuffer(backend, padded * inputs * 2);
+      const auto yF32 = sharedBuffer(backend, rows * outputs * 4);
+      const auto yBf16 = sharedBuffer(backend, rows * outputs * 2);
+      for (uint32_t i = 0; i < rows * inputs; ++i) bits(x)[i] = roundBfloat16(float(int(rng() % 17) - 8) / 8.0F);
+      CommandGraph graph;
+      text.project(graph, mat, x, yF32, rows, true);
+      text.project(graph, mat, x, yBf16, rows, false);
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+      const auto *gotF32 = static_cast<const float *>(yF32.contents());
+      const auto *gotBf16 = bits(yBf16);
+      for (uint32_t r = 0; r < rows; ++r) {
+        for (uint32_t c = 0; c < outputs; ++c) {
+          double ref = 0;
+          for (uint32_t k = 0; k < inputs; ++k)
+            ref += double(widenBfloat16(bits(x)[r * inputs + k])) * double(widenBfloat16(bits(w)[c * inputs + k]));
+          require(std::abs(gotF32[r * outputs + c] - float(ref)) < 1e-2F, "HybridText::project bf16->f32 mismatch");
+          require(std::abs(widenBfloat16(gotBf16[r * outputs + c]) - float(ref)) < 0.05F,
+                  "HybridText::project bf16->bf16 mismatch");
         }
       }
     }
@@ -1450,7 +1713,7 @@ void multiRequestKernels(MetalBackend &backend) {
 // Verify HybridText::attention produces identical row-0 output across split
 // boundaries whether run as 1-row decode, 4-row speculative verification, or
 // ragged multi-lane batches (both FP8 Target and BF16 Prediction caches).
-void attentionSplitBoundaryParity(MetalBackend &backend) {
+void attentionSplitBoundaryParity(MetalBackend &backend, bool int8Index) {
   constexpr uint32_t kLaneCtx = 2176u;
   constexpr uint32_t kTotalCtx = kLaneCtx * 2u;
   constexpr uint32_t kPage = SPLASH_TARGET_KV_BLOCK_TOKENS;
@@ -1507,7 +1770,7 @@ void attentionSplitBoundaryParity(MetalBackend &backend) {
     w.qHeads = {qh, qhOut, WIDE_WIDTH};
   }
 
-  splash::ops::HybridText ht(backend, 16, kTotalCtx);
+  splash::ops::HybridText ht(backend, 16, kTotalCtx, int8Index);
   const auto pages0 = sharedBuffer(backend, kLanePages * 4);
   const auto pages1 = sharedBuffer(backend, kLanePages * 4);
   for (uint32_t i = 0; i < kLanePages; ++i) {
@@ -1521,7 +1784,7 @@ void attentionSplitBoundaryParity(MetalBackend &backend) {
       sharedBuffer(backend, kTotalCtx * SPARSE_MQA_WIDTH),
       sharedBuffer(backend, kTotalCtx * 2u),
       sharedBuffer(backend, kTotalCtx * SPARSE_INDEX_WIDTH),
-      sharedBuffer(backend, kTotalCtx),
+      sharedBuffer(backend, kTotalCtx * SparseHistory::indexScaleBytes(int8Index)),
   };
   splash::ops::SparseHistory predCache{
       sharedBuffer(backend, kTotalCtx * SPARSE_MQA_WIDTH * 2u),
@@ -1529,7 +1792,7 @@ void attentionSplitBoundaryParity(MetalBackend &backend) {
       sharedBuffer(backend, kTotalCtx * SPARSE_MQA_WIDTH * 2u),
       {},
       sharedBuffer(backend, kTotalCtx * SPARSE_INDEX_WIDTH),
-      sharedBuffer(backend, kTotalCtx),
+      sharedBuffer(backend, kTotalCtx * SparseHistory::indexScaleBytes(int8Index)),
   };
   {
     auto rawK = sharedBuffer(backend, kTotalCtx * SPARSE_MQA_WIDTH * 2u);
@@ -1545,10 +1808,10 @@ void attentionSplitBoundaryParity(MetalBackend &backend) {
           SparseRows{0, kTotalCtx, SPARSE_MQA_WIDTH, 1, 0, 0}, {kTotalCtx * SPARSE_MQA_WIDTH / 128u, 1, 1}, {128, 1, 1});
     g.add("sparse_quantize_fp8", {rawV, targetCache.values, targetCache.valueScales, ht.pages},
           SparseRows{0, kTotalCtx, SPARSE_MQA_WIDTH, 1, 0, 0}, {kTotalCtx * SPARSE_MQA_WIDTH / 128u, 1, 1}, {128, 1, 1});
-    g.add("sparse_quantize_fp8", {rawIK, targetCache.index, targetCache.indexScales, ht.pages},
-          SparseRows{0, kTotalCtx, SPARSE_INDEX_WIDTH, 1, 0, 0}, {kTotalCtx * SPARSE_INDEX_WIDTH / 128u, 1, 1}, {128, 1, 1});
-    g.add("sparse_quantize_fp8", {rawIK, predCache.index, predCache.indexScales, ht.pages},
-          SparseRows{0, kTotalCtx, SPARSE_INDEX_WIDTH, 1, 0, 0}, {kTotalCtx * SPARSE_INDEX_WIDTH / 128u, 1, 1}, {128, 1, 1});
+    for (const auto *cache : {&targetCache, &predCache})
+      g.add(int8Index ? "quantize_index_k" : "sparse_quantize_fp8",
+            {rawIK, cache->index, cache->indexScales, ht.pages}, SparseRows{0, kTotalCtx, SPARSE_INDEX_WIDTH, 1, 0, 0},
+            {kTotalCtx, 1, 1}, {int8Index ? 32u : 128u, 1, 1});
     static_cast<void>(backend.submitCommandAsync(g.dispatches()).wait());
   }
 
@@ -1559,7 +1822,8 @@ void attentionSplitBoundaryParity(MetalBackend &backend) {
   // 1. Single-lane 1-row decode vs 4-row speculative verify across split boundaries.
   for (const auto pass : {splash::ops::SparsePass::Target, splash::ops::SparsePass::Prediction}) {
     const auto &cache = pass == splash::ops::SparsePass::Target ? targetCache : predCache;
-    for (uint32_t pos : {63u, 124u, 125u, 126u, 127u, 128u, 188u, 190u, 252u, 254u, 255u, 510u, 1022u, 2046u, 2047u}) {
+    for (uint32_t pos : {63u, 124u, 125u, 126u, 127u, 128u, 188u, 190u, 252u, 254u, 255u, 510u, 1022u, 2046u,
+                         2047u, 2048u, 2079u}) {
       std::memcpy(ht.input.contents(), inRows.contents(), WIDE_WIDTH * 2u);
       const splash::ops::AttentionLane single{0u, 1u, pos, pages0};
       {
@@ -1582,7 +1846,7 @@ void attentionSplitBoundaryParity(MetalBackend &backend) {
   }
 
   // 2. Multi-lane batched attention with ragged lengths and totalRows = 8 (previously halved mqaSplits).
-  for (uint32_t pos0 : {126u, 255u, 2047u}) {
+  for (uint32_t pos0 : {126u, 255u, 2047u, 2048u, 2079u}) {
     std::memcpy(ht.input.contents(), inRows.contents(), WIDE_WIDTH * 2u);
     const splash::ops::AttentionLane solo{0u, 1u, pos0, pages0};
     {
@@ -1605,6 +1869,36 @@ void attentionSplitBoundaryParity(MetalBackend &backend) {
     require(!std::memcmp(refRow.data(), ht.update.contents(), WIDE_WIDTH * 2u),
             "batched multi-lane attention changed row-0 output across a split boundary");
   }
+}
+
+// Queued expert work can follow a failed host step. Before the first
+// load, every entry has exactly the unpublished state such work sees.
+void unpublishedSlots(MetalBackend &backend, const splash::model::LatentExpertStore &store) {
+  const auto slots = store.slotTable(0);
+  const auto ids = zeros(backend, LATENT_ROUTES * sizeof(uint32_t));
+  const auto desc = zeros(backend, 3 * 16);
+  auto *words = static_cast<uint32_t *>(desc.contents());
+  words[1] = 1;  // one tile
+  words[10] = 1; // one row of expert 0
+  constexpr size_t count = 64 * LATENT_HIDDEN;
+  const auto x = zeros(backend, count * 2);
+  const auto y = sharedBuffer(backend, count * 2);
+  std::fill_n(bits(y), count, uint16_t{0xaaaa});
+  CommandGraph graph;
+  for (const bool up : {true, false}) {
+    const uint32_t width = up ? LATENT_EXPAND_TILE : LATENT_CONTRACT_TILE;
+    graph.add(up ? "latent_expand_streamed" : "latent_contract_streamed", {x, slots, ids, y}, {1, 1, 1});
+    graph.addresses(store.liveChunks());
+    graph.add(up ? "latent_expand_dedup_streamed" : "latent_contract_dedup_streamed",
+              {x, slots, ids, desc, y}, {1, 1, 1});
+    graph.addresses(store.liveChunks());
+    graph.add(up ? "latent_expand_batch_streamed" : "latent_contract_batch_streamed",
+              {x, slots, ids, desc, y}, {1, 1, 1}, {width, 1, 1});
+    graph.addresses(store.liveChunks());
+  }
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  require(std::all_of(bits(y), bits(y) + count, [](uint16_t v) { return v == 0xaaaa; }),
+          "an unpublished expert wrote output");
 }
 
 void streamedExperts(MetalBackend &backend) {
@@ -1793,9 +2087,13 @@ void streamedExperts(MetalBackend &backend) {
     splash::model::LatentExpertStore cachedStore(backend, layerSources, owner, std::move(cachedOpts));
     require(cachedStore.fileCacheEnabled(), "opt-in fileCache should enable decode file caching");
   }
+  const uint64_t beforeStore = backend.memoryStats().allocatedBytes;
   splash::model::LatentExpertStore store(backend, std::move(layerSources), owner, std::move(opts));
+  const uint64_t liveWithFloor = backend.memoryStats().allocatedBytes;
+  require(liveWithFloor > beforeStore, "LatentExpertStore allocated no Metal memory");
   require(!store.fileCacheEnabled(), "LatentExpertStore fileCache must default to off");
 
+  unpublishedSlots(backend, store);
   auto runStreamed = [&](uint32_t layer, uint32_t rows, bool isPrefill, const MetalBuffer &biasBuf,
                          const std::vector<uint16_t> &expected, const char *label) {
     splash::ops::LatentWeights wStream = wBase;
@@ -1873,13 +2171,32 @@ void streamedExperts(MetalBackend &backend) {
   runStreamed(1, 131, true, biasAll, refL1R131All, "ARC eviction layer-1 parity failed");
   runStreamed(0, 4, false, wBase.bias, refL0R4, "post-eviction layer-0 reload parity failed");
 
-  // E. WeightMemory release() / restore() lifecycle.
+  // E. WeightMemory release() / restore() lifecycle (including slotTables and refused restore).
   store.release();
   require(store.released() && store.stats().liveBytes == 0 && store.stats().chunks == 0 && store.liveChunks()->empty(),
           "store release did not clear live memory");
+  require(backend.memoryStats().allocatedBytes == beforeStore,
+          "store release left Metal buffers (such as slotTables) allocated");
+  store.release();
+  require(store.released() && backend.memoryStats().allocatedBytes == beforeStore,
+          "idempotent second store release changed state or leaked memory");
+  {
+    const auto rejectBudget = [](uint64_t, const std::function<void()> &) -> AllocationResult {
+      return AllocationFailure::EngineBudget;
+    };
+    bool refused = false;
+    try {
+      static_cast<void>(store.restore(rejectBudget));
+    } catch (const MetalAllocationError &e) {
+      refused = e.failure() == AllocationFailure::EngineBudget;
+    }
+    require(refused && store.released() && backend.memoryStats().allocatedBytes == beforeStore,
+            "refused store restore leaked memory or cleared released state");
+  }
   require(store.restore(splash::metal::admittedWithin), "store restore failed");
-  require(!store.released() && store.stats().chunks == 1 && store.stats().slots == 512 && store.stats().resident == 0,
-          "store restore stats mismatch");
+  require(!store.released() && store.stats().chunks == 1 && store.stats().slots == 512 && store.stats().resident == 0 &&
+              backend.memoryStats().allocatedBytes == liveWithFloor,
+          "store restore stats or memory mismatch");
   runStreamed(0, 4, false, wBase.bias, refL0R4, "post-restore layer-0 reload parity failed");
 
   // F. GGUF GGML_TYPE_MXFP4 packing + LatentExpertStore GGUF streaming parity.
@@ -2324,7 +2641,8 @@ void verifyMixedBatch(MetalBackend &backend, const std::filesystem::path &direct
 // Lane 0 needs a two-token close while lane 1 can still draft.
 void verifyThinkingBudget(MetalBackend &backend, const std::filesystem::path &directory) {
   using splash::model::ResidentDecoder;
-  const auto floor = ResidentDecoder::minimumExpertMemoryBytes(directory);
+  const auto floor =
+      ResidentDecoder::packedExpertBytes(directory, false) ? 0 : ResidentDecoder::minimumExpertMemoryBytes(directory);
   ResidentDecoder decoder(backend, directory, 256, 0, 2, true, {floor, floor});
   constexpr uint32_t think = 34, close = 35;
   const uint32_t prompt[] = {1, 3, 2048, 4, think};
@@ -2377,6 +2695,54 @@ void verifyThinkingBudget(MetalBackend &backend, const std::filesystem::path &di
   const auto end = std::ranges::find(output, close);
   require(end != output.end() && end - output.begin() <= budgets[1].tokens, "queued token exceeded thinking budget");
   for (const auto &item : items) decoder.end(item.requestId);
+
+  // The prompt ends at a tool result. Force the two possible openings on
+  // separate lanes, then exercise the mask transition and the budget. The
+  // opening itself must not consume the one token of thinking text.
+  {
+    constexpr uint32_t call = 9, text = 2048;
+    const uint32_t reply[] = {1, 5, 6, 3, text, 4, 7, text, 8};
+    const splash::ThinkingBudget optional{1, {close}, close, {think}};
+    for (auto &item : items) {
+      splash::ModelRequest request{};
+      request.id = item.requestId;
+      request.prompt = reply;
+      request.maxNewTokens = 12;
+      request.constraint = splash::ConstraintMode::TokenMask;
+      request.thinkingBudget = &optional;
+      require(decoder.begin(request).granted(), "optional thinking lane not admitted");
+      item.logicalPosition = 0;
+      item.inputTokens = reply;
+      item.tokenCount = std::size(reply);
+    }
+    plan.kind = splash::WorkKind::Prefill;
+    static_cast<void>(decoder.submit(plan, items, {})->wait());
+    for (auto &item : items) {
+      item.logicalPosition = std::size(reply);
+      item.inputTokens = {};
+      item.tokenCount = 1;
+    }
+    plan.kind = splash::WorkKind::Decode;
+    const auto select = [&](uint32_t first, uint32_t second) {
+      const uint32_t wanted[] = {first, second};
+      for (size_t i = 0; i < items.size(); ++i) {
+        std::vector<uint32_t> mask(splash::model::NemoChonk::vocabulary / 32);
+        mask[wanted[i] / 32] = 1u << (wanted[i] % 32);
+        require(!decoder.provideMask(items[i].requestId, mask, {}), "optional thinking mask rejected");
+      }
+      const auto step = decoder.submit(plan, items, {})->wait();
+      for (size_t i = 0; i < items.size(); ++i) {
+        require(step[i].failure.empty() && step[i].outputTokens == std::vector<uint32_t>{wanted[i]},
+                "optional thinking mask or budget mismatch");
+        ++items[i].logicalPosition;
+      }
+    };
+    select(think, call);
+    select(text, text);
+    select(close, 32);
+    select(call, text);
+    for (const auto &item : items) decoder.end(item.requestId);
+  }
 
   // Mid-command stateCaptures must advance asynchronously via ticket->advance()
   // and produce a restorable prefix state matching direct prefill.
@@ -2439,6 +2805,100 @@ void verifyThinkingBudget(MetalBackend &backend, const std::filesystem::path &di
     decoder.end(100);
     decoder.releaseExtent(0);
   }
+
+  // Full ResidentDecoder + KvPool + Cache idle release must free 100% of
+  // decoder Metal allocations and cleanly restore prefill/decode/MTP.
+  {
+    const uint64_t beforeFull = backend.memoryStats().allocatedBytes;
+    ResidentDecoder fullDec(backend, directory, 256, 0, 1, true, {floor, floor});
+    splash::engine::KvPool pool(fullDec, fullDec.pageCount());
+    splash::engine::Cache cache(pool, nullptr, {});
+    struct LocalKvMemory final : splash::model::WeightMemory {
+      splash::engine::KvPool &pool;
+      splash::engine::Cache &cache;
+      LocalKvMemory(splash::engine::KvPool &p, splash::engine::Cache &c) noexcept : pool(p), cache(c) {}
+      [[nodiscard]] bool released() const noexcept override {
+        return pool.allocatedExtents(splash::kv::PageForm::Full) == 0;
+      }
+      void release() override {
+        cache.setWantedChains({});
+        const uint64_t targetBytes = pool.allocatedBytes();
+        if (!targetBytes) return;
+        splash::engine::VictimQuery query;
+        query.need.bytes = targetBytes;
+        query.lackingBytes = targetBytes;
+        query.rights.units = true;
+        query.rights.inUse = true;
+        query.rights.certainReuse = splash::engine::TakeRights::CertainReuse::All;
+        query.rights.reserves = splash::engine::TakeRights::Reserves::NextExtent;
+        while (const auto victim = cache.peek(query, nullptr)) {
+          if (!cache.take(query, *victim).gave()) break;
+        }
+        static_cast<void>(cache.releaseEmptyExtents(false));
+      }
+      [[nodiscard]] bool restore(const AllocationAdmission &) override {
+        const AllocationResult restored = pool.fillRunway(splash::kv::PageForm::Full);
+        if (!restored) throw MetalAllocationError("unable to restore KV history", restored.failure);
+        return true;
+      }
+    } kvMem(pool, cache);
+    fullDec.setKvMemory(&kvMem);
+
+    std::vector<uint32_t> p40(40u);
+    for (uint32_t i = 0; i < 40u; ++i) p40[i] = 1024u + (i * 19u) % 2000u;
+    auto runGreedy = [&](uint64_t id) {
+      cache.beginRequest(id);
+      require(cache.ensureTokens(id, p40.size() + 4u).granted(), "full idle-release ensureTokens failed");
+      const auto table = cache.cutPageTable(id);
+      splash::ModelRequest req{};
+      req.id = id;
+      req.prompt = p40;
+      req.maxNewTokens = 4;
+      req.flags = splash::RequestIgnoreEndOfSequence;
+      require(fullDec.begin(req).granted(), "full idle-release begin failed");
+      splash::ModelBatchItem item{};
+      item.requestId = id;
+      item.pageTable = table.pages;
+      item.inputTokens = p40;
+      item.tokenCount = static_cast<uint32_t>(p40.size());
+      splash::BatchPlan p{};
+      p.kind = splash::WorkKind::Prefill;
+      static_cast<void>(fullDec.submit(p, {&item, 1}, {})->wait());
+      static_cast<void>(cache.publishCommittedBlocks(id, p40, 32u, {}));
+      const auto snap = fullDec.snapshot(id);
+      if (snap) cache.publishCompositeState(cache.blockAt(id, 32u), snap, false);
+      item.logicalPosition = static_cast<uint32_t>(p40.size());
+      item.inputTokens = {};
+      item.tokenCount = 1;
+      p.kind = splash::WorkKind::Decode;
+      const auto decRes = fullDec.submit(p, {&item, 1}, {})->wait();
+      require(decRes.size() == 1 && decRes[0].failure.empty() && !decRes[0].outputTokens.empty(),
+              "full idle-release decode failed");
+      fullDec.end(id);
+      cache.endRequest(id);
+      return decRes[0].outputTokens;
+    };
+
+    const auto expectedTokens = runGreedy(201);
+    require(cache.snapshot().pool.pagesPrefix > 0 && cache.snapshot().stateCache.entries > 0,
+            "full idle-release test did not populate cache");
+
+    fullDec.weightMemory().release();
+    require(fullDec.weightMemory().released() && pool.allocatedExtents(splash::kv::PageForm::Full) == 0 &&
+                cache.snapshot().pool.pagesPrefix == 0 && cache.snapshot().stateCache.entries == 0,
+            "full idle-release did not drain KV pool and cache");
+    require(backend.memoryStats().allocatedBytes == beforeFull,
+            "full ResidentDecoder idle release leaked Metal memory");
+
+    while (!fullDec.weightMemory().restore(splash::metal::admittedWithin)) {
+      while (fullDec.weightMemory().writing()) std::this_thread::yield();
+    }
+    require(!fullDec.weightMemory().released() && pool.allocatedExtents(splash::kv::PageForm::Full) == 1,
+            "full ResidentDecoder restore did not recover KV extent");
+    require(cache.lookup(p40, {}).kvBoundary == 0, "stale prefix hit survived full idle release");
+    require(runGreedy(202) == expectedTokens, "post-restore greedy decode diverged after full idle release");
+    fullDec.setKvMemory(nullptr);
+  }
 }
 
 // Verify external DFlash2 draft model wired into ResidentDecoder:
@@ -2448,7 +2908,8 @@ void verifyExternalDFlash(MetalBackend &backend, const std::filesystem::path &na
                           const std::filesystem::path &draftDir) {
   using splash::model::NemoChonk;
   using splash::model::ResidentDecoder;
-  const auto floor = ResidentDecoder::minimumExpertMemoryBytes(nanoDir);
+  const auto floor =
+      ResidentDecoder::packedExpertBytes(nanoDir, true) ? 0 : ResidentDecoder::minimumExpertMemoryBytes(nanoDir);
   const std::vector<uint32_t> prompt = {1, 3, 2048, 2049, 2050, 2051, 2052, 2053, 2054, 2055, 2056, 2057, 2058, 2059,
                                         2060, 2061, 2062, 2063, 2064, 2065, 2066, 2067, 2068, 2069, 2070, 2071, 2072,
                                         2073, 2074, 2075, 2076, 2077, 2078, 2079, 4, 34, 35};
@@ -2880,10 +3341,26 @@ void sizingAndStepScratch(MetalBackend &backend) {
   using splash::ops::Pixtral;
   // A directory without params.json sizes as Nano.
   const auto nano = std::filesystem::temp_directory_path() / "nemochonk-sizing-without-params";
+  constexpr splash::model::NemoLayout q8{.q8Trunk = true};
+  for (bool int8 : {false, true}) {
+    const uint64_t layerPage = splash::kv::kPageTokens * (int8 ? 646u : 645u);
+    require(NemoChonk::pageBytes({.hasPredictor = false, .int8Activations = int8}) == 8u * layerPage &&
+                NemoChonk::pageBytes({.int8Activations = int8}) == 9u * layerPage,
+            "incorrect index scale or predictor page size");
+    for (bool external : {false, true}) {
+      const splash::model::NemoLayout noMtp{.q8Trunk = true, .hasPredictor = external, .int8Activations = int8};
+      const auto bytes = [&](uint32_t context) {
+        return NemoChonk::nonExpertBytes(nano, context, 1u, noMtp, external);
+      };
+      const uint32_t extraPages = NemoChonk::pageCount(8192u) - NemoChonk::pageCount(4096u);
+      require(bytes(8192u) - bytes(4096u) == 8u * layerPage * extraPages,
+              "predictorless KV budget includes MTP pages");
+    }
+  }
   // Vision sizing must account for both Pixtral weights (~3.2 GiB) and patch arena.
-  const uint64_t noVision = NemoChonk::nonExpertBytes(nano, 400000u, 2u, true, false, 0u);
-  const uint64_t smallVision = NemoChonk::nonExpertBytes(nano, 400000u, 2u, true, false, 4096u);
-  const uint64_t fullVision = NemoChonk::nonExpertBytes(nano, 400000u, 2u, true, false, 12100u);
+  const uint64_t noVision = NemoChonk::nonExpertBytes(nano, 400000u, 2u, q8, false, 0u);
+  const uint64_t smallVision = NemoChonk::nonExpertBytes(nano, 400000u, 2u, q8, false, 4096u);
+  const uint64_t fullVision = NemoChonk::nonExpertBytes(nano, 400000u, 2u, q8, false, 12100u);
   require(smallVision - noVision == (3200ULL << 20) + Pixtral::plannedArenaBytes(4096u),
           "nonExpertBytes small-vision delta mismatch");
   require(fullVision - noVision == (3200ULL << 20) + Pixtral::plannedArenaBytes(12100u),
@@ -2891,27 +3368,36 @@ void sizingAndStepScratch(MetalBackend &backend) {
   require(fullVision > smallVision && fullVision - noVision > (3700ULL << 20),
           "nonExpertBytes vision budget undercounts Pixtral weights or arena");
   // Resident requiredBytes must use the same nonExpertBytes formula (including long-context scratch).
-  require(NemoChonk::requiredBytes(nano, 1048576u, 1u, false, 0u, false, 12100u) ==
-              NemoChonk::nonExpertBytes(nano, 1048576u, 1u, false, false, 12100u) +
+  require(NemoChonk::requiredBytes(nano, 1048576u, 1u, {}, 0u, false, 12100u) ==
+              NemoChonk::nonExpertBytes(nano, 1048576u, 1u, {}, false, 12100u) +
                   NemoChonk::totalExpertMemoryBytes(nano),
           "resident requiredBytes diverged from nonExpertBytes + totalExpertMemoryBytes");
   // Streamed prefill groups reserve (groupChunks - 1) extra FP32 wide-stream chunks.
   constexpr uint64_t kStreamChunkBytes = 4096ULL * 3ULL * WIDE_WIDTH * 4ULL;
-  require(NemoChonk::nonExpertBytes(nano, 4096u, 1u, true, false, 0u, true) ==
-              NemoChonk::nonExpertBytes(nano, 4096u, 1u, true, false, 0u, false),
+  require(NemoChonk::nonExpertBytes(nano, 4096u, 1u, q8, false, 0u, true) ==
+              NemoChonk::nonExpertBytes(nano, 4096u, 1u, q8, false, 0u, false),
           "4K context should reserve no extra streamed prefill chunk");
-  require(NemoChonk::nonExpertBytes(nano, 8192u, 1u, true, false, 0u, true) -
-                  NemoChonk::nonExpertBytes(nano, 8192u, 1u, true, false, 0u, false) ==
+  require(NemoChonk::nonExpertBytes(nano, 8192u, 1u, q8, false, 0u, true) -
+                  NemoChonk::nonExpertBytes(nano, 8192u, 1u, q8, false, 0u, false) ==
               kStreamChunkBytes,
           "8K streamed context extra prefill chunk bytes mismatch");
-  require(NemoChonk::nonExpertBytes(nano, 131072u, 1u, true, false, 0u, true) -
-                  NemoChonk::nonExpertBytes(nano, 131072u, 1u, true, false, 0u, false) ==
+  require(NemoChonk::nonExpertBytes(nano, 131072u, 1u, q8, false, 0u, true) -
+                  NemoChonk::nonExpertBytes(nano, 131072u, 1u, q8, false, 0u, false) ==
               3ULL * kStreamChunkBytes,
           "128K streamed context extra prefill chunk bytes mismatch");
-  require(NemoChonk::requiredBytes(nano, 131072u, 1u, true, NemoChonk::minimumExpertMemoryBytes(nano), false, 0u) ==
-              NemoChonk::nonExpertBytes(nano, 131072u, 1u, true, false, 0u, true) +
+  require(NemoChonk::requiredBytes(nano, 131072u, 1u, q8, NemoChonk::minimumExpertMemoryBytes(nano), false, 0u) ==
+              NemoChonk::nonExpertBytes(nano, 131072u, 1u, q8, false, 0u, true) +
                   NemoChonk::minimumExpertMemoryBytes(nano),
           "streamed requiredBytes diverged from nonExpertBytes(..., streamedExperts=true)");
+  // Resident MLX experts stay unstreamed and skip MXFP4 INT8 expert metadata.
+  constexpr splash::model::NemoLayout mlxInt8{.q8Trunk = true, .int8Activations = true, .mlxExperts = true};
+  constexpr splash::model::NemoLayout mxfp4Int8{.q8Trunk = true, .int8Activations = true, .mlxExperts = false};
+  require(NemoChonk::nonExpertBytes(nano, 131072u, 1u, mlxInt8, false, 0u, false) <
+              NemoChonk::nonExpertBytes(nano, 131072u, 1u, mxfp4Int8, false, 0u, false),
+          "MLX nonExpertBytes should not reserve MXFP4 INT8 metadata");
+  require(NemoChonk::requiredBytes(nano, 131072u, 1u, mlxInt8, 0u, false, 0u) <
+              NemoChonk::requiredBytes(nano, 131072u, 1u, mxfp4Int8, 0u, false, 0u),
+          "MLX requiredBytes should reflect 2-bit packed experts");
   // A decode step packs every lane, each with its verification rows, however short the context.
   for (const bool streamed : {false, true})
     require(splash::model::ResidentDecoder::workspaceRows(32u, NemoChonk::maximumLanes, streamed) >=
@@ -3030,6 +3516,274 @@ void sizingAndStepScratch(MetalBackend &backend) {
       for (const auto &p : projections) hostPlans.draftLinear().addProjection(hostWarm, dummy, p, dummy, rows, scratch);
     backend.preparePipelines(hostWarm.dispatches());
   }
+
+  // DFlashDraftRing base buffer and DFlashContextWindow buffer must release
+  // and restore cleanly through StepScratch while keeping ring layer views valid.
+  {
+    auto tracker = std::make_shared<splash::model::StateAllocationTracker>();
+    const splash::model::DraftStateLayout layout{2u, 4u, 64u, 256u};
+    const uint64_t beforeDraft = backend.memoryStats().allocatedBytes;
+    splash::model::DFlashDraftRing ring(backend, tracker, layout, "test dflash ring");
+    splash::model::StateAllocation window(backend, tracker, layout.windowBytes(), "test dflash window");
+    const uint64_t withDraft = backend.memoryStats().allocatedBytes;
+    require(withDraft > beforeDraft &&
+                ring.base().allocatedBytes() + window.buffer().allocatedBytes() == withDraft - beforeDraft,
+            "DFlashDraftRing/DFlashContextWindow base buffers missed an allocation");
+    std::memset(ring.layers()[0].keys.contents(), 0x5A, ring.layers()[0].keys.sizeBytes());
+    std::memset(window.buffer().contents(), 0xA5, window.buffer().sizeBytes());
+
+    splash::model::StepScratch draftScratch(
+        backend, {ring.base(), window.buffer()}, [&] {
+          std::memset(ring.base().contents(), 0, ring.base().sizeBytes());
+          std::memset(window.buffer().contents(), 0, window.buffer().sizeBytes());
+        });
+    draftScratch.release();
+    require(draftScratch.released() && backend.memoryStats().allocatedBytes == beforeDraft &&
+                ring.base().contents() == nullptr && ring.layers()[0].keys.contents() == nullptr &&
+                window.buffer().contents() == nullptr,
+            "StepScratch release did not free DFlash ring and context window");
+    require(draftScratch.restore(splash::metal::admittedWithin), "DFlash StepScratch restore failed");
+    require(!draftScratch.released() && backend.memoryStats().allocatedBytes == withDraft &&
+                ring.layers()[0].keys.contents() != nullptr && ring.layers()[1].values.contents() != nullptr &&
+                window.buffer().contents() != nullptr,
+            "DFlash StepScratch restore did not recover ring views or context window");
+    const auto *ringBytes = static_cast<const uint8_t *>(ring.layers()[0].keys.contents());
+    const auto *winBytes = static_cast<const uint8_t *>(window.buffer().contents());
+    require(ringBytes[0] == 0 && winBytes[0] == 0, "DFlash StepScratch restore did not re-zero buffers");
+  }
+
+  // Single-extent KvPool + Cache idle drain/restore lifecycle (matches ResidentKvMemory
+  // in serveResident): drains wanted chains, branching KV blocks, CPU/Metal cached
+  // states, and extent 0 to 0 Metal bytes; survives refused restore; restores cleanly.
+  {
+    class MetalSingleExtentStorage final : public splash::kv::ExtentStorage {
+    public:
+      MetalSingleExtentStorage(MetalBackend &b, uint32_t pages)
+          : backend_(b), pages_(pages), admit_(splash::metal::admittedWithin) {
+        const uint64_t positions = uint64_t{pages_} * splash::kv::kPageTokens;
+        buffers_ = {
+            sharedBuffer(backend_, positions * 128u), sharedBuffer(backend_, positions * 4u),
+            sharedBuffer(backend_, positions * 128u), sharedBuffer(backend_, positions * 4u),
+            sharedBuffer(backend_, positions * 64u),  sharedBuffer(backend_, positions),
+        };
+        uint64_t total = 0;
+        for (const MetalBuffer &buf : buffers_) total += buf.allocatedBytes();
+        bytesPerPage_ = total / pages_;
+      }
+
+      uint32_t pageCount() const noexcept override { return pages_; }
+      uint64_t bytesPerPage(splash::kv::PageForm form) const noexcept override {
+        return form == splash::kv::PageForm::Full ? bytesPerPage_ : 0;
+      }
+      uint32_t extentPages() const noexcept override { return pages_; }
+
+      AllocationResult allocateExtent(uint32_t extent, splash::kv::PageForm form) override {
+        if (extent || allocated_ || form != splash::kv::PageForm::Full)
+          throw std::logic_error("invalid single extent");
+        if (released_) {
+          try {
+            backend_.restoreMemory(buffers_, admit_, "test KV history");
+          } catch (const MetalAllocationError &e) {
+            return e.failure();
+          }
+          released_ = false;
+        }
+        allocated_ = true;
+        return {};
+      }
+
+      void releaseExtent(uint32_t extent) override {
+        if (extent || !allocated_) throw std::logic_error("invalid single extent release");
+        for (const MetalBuffer &buf : buffers_) backend_.releaseMemory(buf);
+        released_ = true;
+        allocated_ = false;
+      }
+
+      void copyPages(std::span<const splash::kv::PageCopy>) override {
+        if (released_) throw std::logic_error("copyPages on released KV history");
+      }
+      void clearPages(std::span<const uint32_t>) override {
+        if (released_) throw std::logic_error("clearPages on released KV history");
+      }
+
+      [[nodiscard]] bool released() const noexcept { return released_; }
+      void setAdmission(AllocationAdmission admit) { admit_ = std::move(admit); }
+
+    private:
+      MetalBackend &backend_;
+      uint32_t pages_;
+      uint64_t bytesPerPage_ = 0;
+      bool allocated_ = false;
+      bool released_ = false;
+      AllocationAdmission admit_;
+      std::vector<MetalBuffer> buffers_;
+    };
+
+    struct TestCachedState final : splash::CompositeState {
+      uint64_t byteSize = 0;
+      MetalBuffer gpuBuf;
+      explicit TestCachedState(uint64_t size) : byteSize(size) {}
+      explicit TestCachedState(MetalBuffer buf) : byteSize(buf.allocatedBytes()), gpuBuf(std::move(buf)) {}
+      [[nodiscard]] uint64_t bytes() const noexcept override { return byteSize; }
+    };
+
+    const uint64_t beforeKv = backend.memoryStats().allocatedBytes;
+    MetalSingleExtentStorage storage(backend, 16u);
+    const uint64_t withKv = backend.memoryStats().allocatedBytes;
+    require(withKv > beforeKv, "MetalSingleExtentStorage allocated no Metal buffers");
+    splash::engine::KvPool pool(storage, storage.pageCount());
+    splash::engine::Cache cache(pool, nullptr, {});
+
+    auto drainKv = [&] {
+      cache.setWantedChains({});
+      const uint64_t targetBytes = pool.allocatedBytes();
+      if (!targetBytes) return;
+      splash::engine::VictimQuery query;
+      query.need.bytes = targetBytes;
+      query.lackingBytes = targetBytes;
+      query.rights.units = true;
+      query.rights.inUse = true;
+      query.rights.certainReuse = splash::engine::TakeRights::CertainReuse::All;
+      query.rights.reserves = splash::engine::TakeRights::Reserves::NextExtent;
+      while (const auto victim = cache.peek(query, nullptr)) {
+        if (!cache.take(query, *victim).gave()) break;
+      }
+      static_cast<void>(cache.releaseEmptyExtents(false));
+    };
+
+    // 1. Draining an already-empty single extent frees extent 0 immediately.
+    drainKv();
+    require(pool.allocatedExtents(splash::kv::PageForm::Full) == 0 && pool.allocatedBytes() == 0 &&
+                storage.released() && backend.memoryStats().allocatedBytes == beforeKv,
+            "empty single-extent idle drain did not release Metal KV buffers");
+    drainKv();
+    require(storage.released() && backend.memoryStats().allocatedBytes == beforeKv,
+            "second empty single-extent drain was not idempotent");
+    require(bool(pool.fillRunway(splash::kv::PageForm::Full)) &&
+                pool.allocatedExtents(splash::kv::PageForm::Full) == 1 && !storage.released() &&
+                backend.memoryStats().allocatedBytes == withKv,
+            "single-extent fillRunway restore after empty drain failed");
+
+    // 2. Populate branching prefix blocks, checkpoint + ordinary CPU/Metal states, and wanted chains.
+    std::vector<uint32_t> promptA(65u), promptB(65u);
+    for (uint32_t i = 0; i < 65u; ++i) {
+      promptA[i] = 100u + i;
+      promptB[i] = i < 32u ? (100u + i) : (500u + i);
+    }
+    cache.beginRequest(1);
+    require(cache.ensureTokens(1, 65u).granted(), "cache ensureTokens req 1 failed");
+    static_cast<void>(cache.publishCommittedBlocks(1, promptA, 64u, {}));
+    const uint64_t a32 = cache.blockAt(1, 32u);
+    const uint64_t a64 = cache.blockAt(1, 64u);
+    cache.publishCompositeState(a32, std::make_shared<TestCachedState>(4096u), true);
+    cache.publishCompositeState(a64, std::make_shared<TestCachedState>(sharedBuffer(backend, 65536u)), false);
+    const auto chainA = cache.chainBlocks(a64);
+    cache.setWantedChains({chainA});
+    cache.endRequest(1);
+
+    cache.beginRequest(2);
+    require(cache.ensureTokens(2, 65u).granted(), "cache ensureTokens req 2 failed");
+    static_cast<void>(cache.publishCommittedBlocks(2, promptB, 64u, {}));
+    cache.publishCompositeState(cache.blockAt(2, 64u), std::make_shared<TestCachedState>(4096u), false);
+    cache.endRequest(2);
+
+    require(cache.snapshot().pool.pagesPrefix == 3u && cache.snapshot().stateCache.entries == 3u &&
+                backend.memoryStats().allocatedBytes > withKv && cache.lookup(promptA, {}).kvBoundary == 64u,
+            "single-extent cache setup did not retain prefix blocks and states");
+
+    // Drain everything: wanted chains, branching KV blocks, CPU + Metal states, and extent 0.
+    drainKv();
+    require(pool.allocatedExtents(splash::kv::PageForm::Full) == 0 && pool.allocatedBytes() == 0 &&
+                cache.snapshot().pool.pagesPrefix == 0 && cache.snapshot().stateCache.entries == 0 &&
+                storage.released() && backend.memoryStats().allocatedBytes == beforeKv,
+            "single-extent idle drain leaked KV blocks, cached states, or Metal memory");
+
+    // 3. Refused restore leaves extent released and 0 bytes leaked; subsequent admitted restore succeeds.
+    storage.setAdmission([](uint64_t, const std::function<void()> &) -> AllocationResult {
+      return AllocationFailure::EngineBudget;
+    });
+    const AllocationResult refused = pool.fillRunway(splash::kv::PageForm::Full);
+    require(!refused && refused.failure == AllocationFailure::EngineBudget &&
+                pool.allocatedExtents(splash::kv::PageForm::Full) == 0 && storage.released() &&
+                backend.memoryStats().allocatedBytes == beforeKv,
+            "refused single-extent KV restore leaked memory or marked extent allocated");
+
+    storage.setAdmission(splash::metal::admittedWithin);
+    require(bool(pool.fillRunway(splash::kv::PageForm::Full)) &&
+                pool.allocatedExtents(splash::kv::PageForm::Full) == 1 && !storage.released() &&
+                backend.memoryStats().allocatedBytes == withKv,
+            "admitted single-extent KV restore failed after refusal");
+    require(cache.lookup(promptA, {}).kvBoundary == 0 && cache.lookup(promptB, {}).kvBoundary == 0,
+            "stale prefix cache entry survived single-extent KV drain");
+
+    // Confirm a new request runs cleanly on the restored extent.
+    cache.beginRequest(3);
+    require(cache.ensureTokens(3, 65u).granted(), "post-restore ensureTokens failed");
+    static_cast<void>(cache.publishCommittedBlocks(3, promptA, 64u, {}));
+    cache.endRequest(3);
+    require(cache.lookup(promptA, {}).kvBoundary == 64u, "post-restore prefix caching failed");
+  }
+}
+
+// Admission only stages a prompt's images. Each encodes in a command of its
+// own ahead of the prefill that reaches it, so the engine loop keeps running.
+void verifyStagedImages(MetalBackend &backend, const std::filesystem::path &directory) {
+  using splash::model::ResidentDecoder;
+  if (!std::filesystem::exists(directory.parent_path() / "vision")) return;
+  const auto floor = ResidentDecoder::minimumExpertMemoryBytes(directory);
+  ResidentDecoder decoder(backend, directory, 256, 64, 1, true, {floor, floor});
+  // Two images of 2x2 merged tokens, a separator after each row.
+  const uint32_t prompt[] = {1, 3, 10, 10, 12, 10, 10, 13, 2048, 10, 10, 12, 10, 10, 13, 4};
+  constexpr uint32_t split = 9, end = std::size(prompt);
+  std::array<splash::ImageSpan, 2> images{};
+  for (size_t i = 0; i < images.size(); ++i)
+    images[i] = {.offset = i ? split : 2u, .tokens = 4, .gridHeight = 4, .gridWidth = 4, .rowSeparators = true};
+  const uint64_t imageBytes = images[0].pixelBytes(ResidentDecoder::imagePatchPixels);
+  const uint32_t pages[] = {0}, scored[] = {1024, 2048};
+
+  const auto score = [&](uint8_t fill, uint32_t firstCommand) {
+    std::vector<uint8_t> pixels(2 * imageBytes, 0);
+    std::fill(pixels.begin() + static_cast<std::ptrdiff_t>(imageBytes), pixels.end(), fill);
+    splash::ModelRequest request{};
+    request.id = 7;
+    request.prompt = prompt;
+    request.images = images;
+    request.imagePixels = pixels;
+    request.scoreTokens = scored;
+    const uint64_t before = decoder.telemetry().imageEncodes;
+    const auto encoded = [&] { return decoder.telemetry().imageEncodes - before; };
+    require(decoder.begin(request).granted(), "image lane not admitted");
+    require(encoded() == 0, "admission encoded an image");
+
+    splash::BatchPlan plan{};
+    plan.kind = splash::WorkKind::Prefill;
+    std::vector<float> logits;
+    for (uint32_t from = 0; from < end;) {
+      const uint32_t to = from ? end : firstCommand;
+      splash::ModelBatchItem item{};
+      item.requestId = request.id;
+      item.logicalPosition = from;
+      item.tokenCount = to - from;
+      item.pageTable = pages;
+      item.inputTokens = std::span(prompt).subspan(from, to - from);
+      const auto ticket = decoder.submit(plan, {&item, 1}, {});
+      while (!ticket->ready()) {
+        ticket->advance();
+        std::this_thread::yield();
+      }
+      logits = ticket->wait()[0].scoreLogits;
+      require(ticket->sample().imageEncodeMilliseconds > 0, "image encode time was charged to the prompt's rows");
+      require(encoded() == (to > split ? 2u : 1u), "a prefill encoded other images than those it reaches");
+      from = to;
+    }
+    decoder.end(request.id);
+    require(logits.size() == std::size(scored) && std::isfinite(logits[0]), "missing image score");
+    return logits;
+  };
+  const auto whole = score(0, end);
+  require(score(0, end) == whole, "staged images are not deterministic");
+  static_cast<void>(score(0, split));
+  require(score(63, end) != whole, "an image's pixels did not reach the prompt");
 }
 
 } // namespace
@@ -3049,13 +3803,19 @@ int main(int argc, char **argv) {
       require(used <= (1536ULL << 20), "wide Nano scratch no longer fits 1.5 GiB");
       std::cout << "wide workspace " << (used >> 20) << " MiB\n";
     }
-    pagedAttention(backend);
+    nanoMlxDense();
+    affineExperts(backend, true);
+    affineExperts(backend, false);
+    for (bool int8 : {false, true}) {
+      if (int8 && backend.capabilities().gpuClass() < splash::GpuClass::Apple10) continue;
+      pagedAttention(backend, int8);
+      q8Prefill(backend, int8);
+      attentionSplitBoundaryParity(backend, int8);
+    }
     groupedExperts(backend);
     projectionsAndArgmax(backend);
-    q8Prefill(backend);
     flashKernels(backend);
     multiRequestKernels(backend);
-    attentionSplitBoundaryParity(backend);
     proxyDraftHeadAndFusedRoutes(backend);
     sizingAndStepScratch(backend);
     if (argc == 5) {
@@ -3063,6 +3823,7 @@ int main(int argc, char **argv) {
     } else if (argc >= 3) {
       verifyMixedBatch(backend, argv[2], argc == 4 ? splash::model::NemoChonk::minimumExpertMemoryBytes(argv[2]) : 0);
       verifyThinkingBudget(backend, argv[2]);
+      verifyStagedImages(backend, argv[2]);
     }
     // The final source-change test intentionally fails a host step, which
     // marks that backend unhealthy. Keep it separate from other commands.

@@ -1,6 +1,7 @@
 """Mistral's v15 conversation encoding and byte-level streaming decoder."""
 
 import json
+import tempfile
 from array import array
 from pathlib import Path
 
@@ -20,7 +21,7 @@ from mistral_common.tokens.tokenizers.tekken import Tekkenizer
 from tiktoken import Encoding
 from tokenizers import Tokenizer, decoders, models
 
-from .chat_format import TEKKEN
+from .chat_format import TEKKEN, TEKKEN_AFTER_TOOL
 from .chat_messages import media_urls
 from .errors import APIError, remaining_request_time
 from .frontend import Prompt, RenderedPrompt, _head_tokens
@@ -68,6 +69,51 @@ class _TekkenValidator(MistralRequestValidatorV15):
             previous = message
 
 
+def _from_mlx(path):
+    """Recover the Tekken ranks from a converted byte-level BPE vocabulary."""
+    from install import gguf, models
+
+    data = models.read_json(path)
+    model = data.get("model")
+    if not isinstance(model, dict) or model.get("type") != "BPE":
+        raise ValueError("expected a byte-level BPE tokenizer")
+    # Conversion preserves the byte table. A different split rule would
+    # silently change the tokens of prompts containing long numbers.
+    match data.get("pre_tokenizer"):
+        case {
+            "type": "Sequence",
+            "pretokenizers": [
+                {
+                    "type": "Split",
+                    "pattern": {"Regex": gguf.TEKKEN_NUM3_PATTERN},
+                    "behavior": "Isolated",
+                    "invert": False,
+                },
+                {"type": "ByteLevel", "add_prefix_space": False, "use_regex": False},
+            ],
+        } if data.get("normalizer") is None:
+            pass
+        case _:
+            raise ValueError("expected the Tekken v15 pre-tokenizer")
+    vocab = model.get("vocab")
+    if not isinstance(vocab, dict) or len(vocab) != 262144:
+        raise ValueError("expected the Nano vocabulary")
+    tokens = [None] * len(vocab)
+    for piece, index in vocab.items():
+        if (
+            not piece
+            or type(index) is not int
+            or not 0 <= index < len(tokens)
+            or tokens[index] is not None
+        ):
+            raise ValueError("invalid Nano vocabulary index")
+        tokens[index] = piece
+    with tempfile.TemporaryDirectory(prefix="splash-tekken-") as folder:
+        tekken = Path(folder) / "tekken.json"
+        tekken.write_bytes(gguf.tekken_bytes(tokens))
+        return MistralTokenizer.from_file(tekken)
+
+
 class Tekken:
     frames_text_parts = False
     reads_effort = True
@@ -85,7 +131,11 @@ class Tekken:
     reasoning = {"thinks": False, "default": None, "efforts": ["low", "high", "max"]}
 
     def __init__(self, path: Path):
-        mistral = MistralTokenizer.from_file(path)
+        mistral = (
+            _from_mlx(path.with_name("tokenizer.json"))
+            if not path.exists() and path.with_name("tokenizer.json").is_file()
+            else MistralTokenizer.from_file(path)
+        )
         tok = mistral.instruct_tokenizer.tokenizer
         if (
             not isinstance(tok, Tekkenizer)
@@ -104,7 +154,7 @@ class Tekken:
         self.eos_token_id = tok.eos_id
         special = {tok.id_to_piece(i): i for i in range(tok.num_special_tokens)}
         if (
-            special.get("[THINK]") != 34
+            (special.get(TEKKEN.think_open),) != TEKKEN_AFTER_TOOL.think_start_ids
             or [special.get(tag) for tag in ("[IMG]", "[IMG_BREAK]", "[IMG_END]")]
             != [10, 12, 13]
             or special.get("[AVAILABLE_TOOLS]") != 5
@@ -174,7 +224,21 @@ class Tekken:
     def render_unthinking(self, messages, deadline):
         """The prompt of a chat request with these text messages alone and
         effort none."""
-        prompt = Prompt(messages, None, None, None, "none")
+        prompt = Prompt(
+            messages=messages,
+            tools=None,
+            tool_policy=None,
+            head_tools=None,
+            reasoning_effort="none",
+            response_schema=None,
+            response_validator=None,
+            preserve_thinking=None,
+            enable_thinking=None,
+            template_kwargs={},
+            sent_effort=None,
+            template_effort=None,
+            response_format=None,
+        )
         return self.render(prompt, deadline, self._turn_openings, True, [])
 
     def render(self, prompt, deadline, turn_openings, add_generation_prompt, images):
@@ -221,11 +285,17 @@ class Tekken:
             raise APIError(
                 400, "Invalid Mistral conversation", "invalid_messages"
             ) from error
+        # V15 can go straight from [/TOOL_RESULTS] to [TOOL_CALLS].
+        # Leave the opening to the model on that turn, not on user turns.
         suffix = []
+        output_format = None
         if add_generation_prompt:
-            suffix.append(self.tok.get_special_token(TEKKEN.think_open))
-            if not thinking:
-                suffix.append(TEKKEN.think_end_id)
+            if thinking and messages and messages[-1]["role"] == "tool":
+                output_format = TEKKEN_AFTER_TOOL
+            else:
+                suffix.append(self.tok.get_special_token(TEKKEN.think_open))
+                if not thinking:
+                    suffix.append(TEKKEN.think_end_id)
         ids = tokens + suffix
         text = self.decode(ids)
         remaining_request_time(deadline)
@@ -233,14 +303,20 @@ class Tekken:
         if len(positions) != len(images):
             raise APIError(400, "Unexpected image placeholders", "invalid_messages")
         return RenderedPrompt(
-            text,
-            array("I", ids),
-            images,
-            media_urls(messages, "image_url"),
-            positions,
-            thinking and add_generation_prompt,
-            len(suffix),
-            _head_tokens(
+            text=text,
+            tokens=array("I", ids),
+            images=images,
+            image_urls=media_urls(messages, "image_url"),
+            image_positions=positions,
+            thinking=thinking and bool(suffix),
+            generation_prompt_tokens=len(suffix),
+            head_tokens=_head_tokens(
                 messages, prompt.tools, ids, self._turn_openings or turn_openings
             ),
+            videos=[],
+            video_urls=[],
+            video_positions=[],
+            answering=False,
+            turn=None,
+            output_format=output_format,
         )

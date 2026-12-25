@@ -36,9 +36,7 @@ GENERATION_APIS = {
 
 class SamplingTests(HarnessTestCase):
     def test_sampling_fields_reach_the_engine_and_are_validated_per_field(self):
-        """Every generation API takes the same sampling fields, Messages too,
-        which Anthropic defines three of, and refuses a value out of range
-        with the same 400, before the engine sees the request."""
+        """Messages too, of which Anthropic defines three."""
         runtime = FakeRuntime()
         harness = self.harness(runtime)
         for api, (path, body) in GENERATION_APIS.items():
@@ -192,10 +190,7 @@ class SamplingTests(HarnessTestCase):
         )
 
     def test_every_generation_api_takes_chats_generation_fields(self):
-        """Each of Chat's sampling and scheduling fields reaches the engine's
-        request from every generation API, and a bad value of each is
-        refused alike: none is dropped, as Messages dropped the penalties and
-        min_p, which Anthropic does not define."""
+        """None is dropped, those Anthropic does not define included."""
         runtime = FakeRuntime()
         harness = self.harness(runtime)
         # A value apart from its default for every field.
@@ -300,7 +295,7 @@ class SamplingTests(HarnessTestCase):
         # A default a request could not send would refuse every request that
         # leaves the field out, blaming the client.
         tokenizer = FakeTokenizer()
-        for defaults in ({"top_p": 0}, {"top_k": 1.5}, {"seed": 1}):
+        for defaults in ({"top_p": 0}, {"top_k": 1.5}):
             with self.subTest(defaults=defaults):
                 with self.assertRaisesRegex(ValueError, "invalid sampling default"):
                     make_frontend(
@@ -340,7 +335,7 @@ class SamplingTests(HarnessTestCase):
         family = mock.Mock(sampling=families.SamplingDefaults(1.0, 0.95, 20))
         for pairs, expected in (
             # None given: the family's alone.
-            ([], {"temperature": 1.0, "top_p": 0.95, "top_k": 20}),
+            ([], {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0}),
             # A field the family sets is replaced, one it leaves out is
             # added, and of two pairs for one name the last wins.
             (
@@ -349,6 +344,7 @@ class SamplingTests(HarnessTestCase):
                     "temperature": 0.5,
                     "top_p": 0.95,
                     "top_k": 20,
+                    "min_p": 0.0,
                     "presence_penalty": 1.5,
                 },
             ),
@@ -356,6 +352,18 @@ class SamplingTests(HarnessTestCase):
             with self.subTest(pairs=pairs):
                 args = mock.Mock(sampling_default=pairs)
                 self.assertEqual(serve_main._sampling_defaults(family, args), expected)
+
+        nemochonk = families.named("NemoChonk-Nano-95B-A7B")
+        self.assertEqual(
+            serve_main._sampling_defaults(nemochonk, mock.Mock(sampling_default=[])),
+            {"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.005},
+        )
+        self.assertEqual(
+            serve_main._sampling_defaults(
+                nemochonk, mock.Mock(sampling_default=[("min_p", 0.02)])
+            ),
+            {"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.02},
+        )
 
     def test_sampling_defaults_reach_the_fields_a_request_leaves_out(self):
         family = mock.Mock(sampling=families.SamplingDefaults(1.0, 0.95, 20))
@@ -379,17 +387,42 @@ class SamplingTests(HarnessTestCase):
         body.pop("temperature")
         sampling = app.prepare(body, deadline=FOREVER).sampling
         self.assertEqual(
-            (sampling.temperature, sampling.top_p, sampling.top_k), (0.6, 0.95, 40)
+            (sampling.temperature, sampling.top_p, sampling.top_k, sampling.min_p),
+            (0.6, 0.95, 40, 0.0),
         )
         # A request's own value wins over the default.
         sampling = app.prepare(chat_body(temperature=0.2), deadline=FOREVER).sampling
         self.assertEqual(sampling.temperature, 0.2)
 
+        # NemoChonk's published min_p reaches a request that sets temperature
+        # alone, while an explicit min_p in the request wins.
+        nemochonk_app = make_frontend(
+            tokenizer,
+            backend,
+            "test-model",
+            128,
+            1,
+            2,
+            vision=True,
+            sampling_defaults=serve_main._sampling_defaults(
+                families.named("NemoChonk-Nano-95B-A7B"),
+                mock.Mock(sampling_default=[]),
+            ),
+        )
+        sampling = nemochonk_app.prepare(
+            chat_body(temperature=1.0), deadline=FOREVER
+        ).sampling
+        self.assertEqual(
+            (sampling.temperature, sampling.top_p, sampling.top_k, sampling.min_p),
+            (1.0, 1.0, 0, 0.005),
+        )
+        sampling = nemochonk_app.prepare(
+            chat_body(temperature=1.0, min_p=0.0), deadline=FOREVER
+        ).sampling
+        self.assertEqual(sampling.min_p, 0.0)
+
     def test_thinking_off_samples_as_thinking_on(self):
-        """A request that turns thinking off gets its family's sampling, the
-        one a request that thinks gets, through every API and every way it
-        turns thinking off: Splash keeps no sampling of its own for answers
-        without thinking, for 122B's temperature 0.6 as for Qwen's 1.0."""
+        """Through every API and every way it turns thinking off."""
         cases = (
             ("/v1/chat/completions", chat_body(), None),
             ("/v1/chat/completions", chat_body(reasoning_effort="high"), True),

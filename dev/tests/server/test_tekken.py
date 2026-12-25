@@ -13,12 +13,11 @@ from llguidance import LLMatcher
 
 from dev.tests import server_fixtures as fixtures
 from dev.tests.server.test_images import png_bytes
-from dev.tests.tool_output import put, streamed_arguments, tool_policy
+from dev.tests.tool_output import Reader, put, streamed_arguments, tool_policy
 from server import images, tool_schema
 from server.chat_format import TEKKEN
 from server.dialects import scoring
 from server.errors import APIError
-from server.output import StreamingToolCallProjector
 from server.tekken import Tekken
 
 
@@ -149,6 +148,135 @@ class TekkenTest(unittest.TestCase):
             consumed = matcher.consume_tokens(tokens)
             self.assertEqual(consumed and matcher.is_accepting(), valid)
 
+    @staticmethod
+    def after_tool(**options):
+        tool = dict(
+            type="function",
+            function=dict(name="weather", parameters=dict(type="object")),
+        )
+        call = dict(
+            id="call1",
+            type="function",
+            function=dict(name="weather", arguments='{"city":"Paris"}'),
+        )
+        return dict(
+            messages=[
+                dict(role="user", content="Weather in Paris and Rome?"),
+                dict(
+                    role="assistant", reasoning_content="Check both.", tool_calls=[call]
+                ),
+                dict(role="tool", tool_call_id="call1", content="sunny"),
+            ],
+            tools=[tool],
+            **options,
+        )
+
+    def test_tool_reply_leaves_the_next_block_to_the_model(self):
+        for effort in ("low", "high", "max"):
+            body = self.after_tool(reasoning_effort=effort)
+            job = self.prepare(**body)
+            text = self.tokenizer.decode(list(job.prompt_tokens))
+            self.assertIn("[THINK]Check both.[/THINK][TOOL_CALLS]weather", text)
+            self.assertTrue(text.endswith("[TOOL_RESULTS]sunny[/TOOL_RESULTS]"))
+            self.assertEqual(job.generation_prompt_tokens, 0)
+            self.assertEqual(
+                len(job.prompt_tokens),
+                self.app.count_tokens(body, deadline=fixtures.FOREVER),
+            )
+
+        off = self.prepare(**self.after_tool(reasoning_effort="none"))
+        self.assertEqual(list(off.prompt_tokens[-3:]), [8, 34, 35])
+        self.assertFalse(off.thinking)
+        body["messages"].append(dict(role="user", content="And tomorrow?"))
+        user = self.prepare(**body)
+        self.assertTrue(user.thinking)
+        self.assertEqual(list(user.prompt_tokens[-2:]), [4, 34])
+
+    def test_tool_reply_accepts_direct_and_reasoned_calls(self):
+        call = '[TOOL_CALLS]weather[ARGS]{"city":"Rome"}'
+        body = self.after_tool(reasoning_effort="high", tool_choice="required")
+        factory = fixtures.FakeConstraintFactory()
+        outputs = [
+            self.tokenizer.encode(prefix + call, add_special_tokens=False)
+            for prefix in ("", "[THINK]Next[/THINK]", "")
+        ]
+        runtime = fixtures.FakeRuntime(
+            *(fixtures.Plan([[token] for token in ids]) for ids in outputs)
+        )
+        harness = fixtures.Harness(
+            runtime,
+            tokenizer=self.tokenizer,
+            chat_format=TEKKEN,
+            chat_templates=self.tokenizer,
+            constraint_factory=factory,
+            max_context=8192,
+        )
+        self.addCleanup(harness.close)
+        for i, (expected, budget) in enumerate((("", None), ("Next", 4), ("", 0))):
+            status, _, payload = harness.request(
+                "POST",
+                "/v1/chat/completions",
+                fixtures.chat_body(
+                    **body, stream=True, max_tokens=64, thinking_token_budget=budget
+                ),
+            )
+            self.assertEqual(status, 200, payload)
+            deltas = [
+                event["choices"][0]["delta"]
+                for event in fixtures.stream_events(payload)
+                if event.get("choices")
+            ]
+            self.assertEqual(
+                "".join(d.get("reasoning_content") or "" for d in deltas), expected
+            )
+            self.assertFalse(any(d.get("content") for d in deltas))
+            arguments = "".join(
+                c["function"].get("arguments", "")
+                for d in deltas
+                for c in d.get("tool_calls") or ()
+            )
+            self.assertEqual(json.loads(arguments), {"city": "Rome"})
+            matcher = LLMatcher(self.tokenizer.grammar, factory.grammars[i])
+            self.assertTrue(matcher.consume_tokens(outputs[i]))
+            self.assertTrue(matcher.is_accepting())
+            sent = runtime.requests[i].frame.thinking_budget
+            self.assertEqual(sent.start, (34,))
+            self.assertEqual(sent.tokens, 64 if budget is None else budget)
+
+    def test_tool_reply_separates_reasoning_from_an_answer(self):
+        answer = self.tokenizer.encode(
+            "[THINK]Done[/THINK]Sunny", add_special_tokens=False
+        )
+        direct = self.tokenizer.encode("7", add_special_tokens=False)
+        runtime = fixtures.FakeRuntime(fixtures.Plan([answer]), fixtures.Plan([direct]))
+        harness = fixtures.Harness(
+            runtime,
+            tokenizer=self.tokenizer,
+            chat_format=TEKKEN,
+            chat_templates=self.tokenizer,
+            max_context=8192,
+        )
+        self.addCleanup(harness.close)
+        for limit, budget in ((64, None), (1, 0)):
+            status, _, payload = harness.request(
+                "POST",
+                "/v1/chat/completions",
+                fixtures.chat_body(
+                    **self.after_tool(reasoning_effort="high"),
+                    max_tokens=limit,
+                    thinking_token_budget=budget,
+                ),
+            )
+            self.assertEqual(status, 200, payload)
+            message = json.loads(payload)["choices"][0]["message"]
+            if limit == 1:
+                self.assertEqual(runtime.requests[-1].frame.thinking_budget.tokens, 0)
+                self.assertEqual(message["content"], "7")
+                self.assertNotIn("reasoning_content", message)
+            else:
+                self.assertEqual(message["reasoning_content"], "Done")
+                self.assertEqual(message["content"], "Sunny")
+
     def test_tool_history_requires_an_id(self):
         call = dict(
             type="function", function=dict(name="weather", arguments={"city": "Paris"})
@@ -178,8 +306,8 @@ class TekkenTest(unittest.TestCase):
         text = f"[TOOL_CALLS]weather[ARGS]{first}[TOOL_CALLS]weather[ARGS]{{}}"
         policy = tool_policy({"weather": dict(type="object")})
         for streaming in (False, True):
-            projector = StreamingToolCallProjector(
-                policy, "0123456789abcdef", syntax=TEKKEN.call_syntax, streaming=streaming
+            projector = Reader(
+                policy, "0123456789abcdef", chat_format=TEKKEN, streaming=streaming
             )
             events = put(projector, text, 1)
             _, calls, owed = projector.finish(False)
@@ -200,8 +328,8 @@ class TekkenTest(unittest.TestCase):
             function=dict(name="weather", parameters=dict(type="object")),
         )
         many_text = "[TOOL_CALLS]weather[ARGS]{}" * 11
-        projector = StreamingToolCallProjector(
-            policy, "0abcde1234567890", syntax=TEKKEN.call_syntax, streaming=False
+        projector = Reader(
+            policy, "0abcde1234567890", chat_format=TEKKEN, streaming=False
         )
         put(projector, many_text, 7)
         _, calls, _ = projector.finish(False)
@@ -221,13 +349,8 @@ class TekkenTest(unittest.TestCase):
 
     def test_structured_array_keeps_quoted_calls_as_text(self):
         text = '[{"literal":"[TOOL_CALLS]weather[ARGS]{}"}]'
-        for policy, syntax in [
-            (None, None),
-            (tool_policy({"weather": dict(type="object")}), TEKKEN.call_syntax),
-        ]:
-            projector = StreamingToolCallProjector(
-                policy, "test", structured=True, syntax=syntax
-            )
+        for policy in (None, tool_policy({"weather": dict(type="object")})):
+            projector = Reader(policy, "test", structured=True, chat_format=TEKKEN)
             put(projector, text, 1)
             self.assertEqual(projector.finish(False)[0], text)
 

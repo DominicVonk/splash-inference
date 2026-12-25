@@ -28,13 +28,12 @@ bool isScan(bool isPrefill, uint32_t rows) {
 }
 
 constexpr uint64_t kHostPageBytes = 16384;
-constexpr uint32_t kInvalidSlot = UINT32_MAX;
+constexpr uint32_t kInvalidSlot = LATENT_EXPERT_INVALID_SLOT;
 constexpr uint64_t kGgufMxfp4BlockBytes = 17u;
 // Each decode miss loads both matrices. Keep the slices block aligned so
 // independent readers unpack directly into disjoint code and scale spans.
 constexpr uint32_t kPartsPerMatrix = 4u;
 constexpr uint32_t kPartsPerExpert = 2u * kPartsPerMatrix;
-
 struct LatentSlotLayout final {
   uint64_t w1CodesBytes = 0;
   uint64_t w1ScalesBytes = 0;
@@ -400,8 +399,9 @@ struct LatentExpertStore::Impl final {
         }
       }
       if (!spans.empty())
-        cachedSpans = std::make_unique<CachedSpans>(std::move(spans), TableFileCache::On,
-                                                    expertCacheSampler(decodeFileCacheHeadroomBytes(layout.slotStride, decodeRows)));
+        cachedSpans = std::make_unique<CachedSpans>(
+            std::move(spans), TableFileCache::On,
+            expertCacheSampler(decodeFileCacheHeadroomBytes(layout.slotStride, decodeRows)));
     }
     scratchMissing.reserve(LATENT_EXPERTS);
     scratchReads.reserve(LATENT_EXPERTS);
@@ -541,6 +541,7 @@ struct LatentExpertStore::Impl final {
     const uint64_t tables = slotTableBytesFor(numLayers);
     s.capBytes = tables + uint64_t{plan.capSlots} * layout.slotStride;
     s.floorBytes = tables + uint64_t{plan.floorSlots} * layout.slotStride;
+    s.chargedBytes = s.capBytes;
     s.capChunks = plan.slotsPerChunk.size();
     s.experts = uint64_t{numLayers} * LATENT_EXPERTS;
     s.slotBytes = {layout.slotStride};
@@ -556,7 +557,6 @@ struct LatentExpertStore::Impl final {
       s.resident = residentCount;
       if (!failed) {
         if (liveChunkCount > plan.floorChunks) {
-          s.releaseUnitBytes = uint64_t{plan.slotsPerChunk[liveChunkCount - 1]} * layout.slotStride;
           for (uint32_t c = liveChunkCount; c > plan.floorChunks; --c)
             s.releaseUnits.push_back(uint64_t{plan.slotsPerChunk[c - 1]} * layout.slotStride);
         }
@@ -1029,8 +1029,7 @@ void LatentExpertStore::release() {
   for (auto &o : impl_->owners) o = {};
   impl_->residentCount = 0;
   impl_->residentCountAtomic.store(0, std::memory_order_relaxed);
-  for (auto &tbl : impl_->slotTables)
-    std::fill_n(static_cast<uint32_t *>(tbl.contents()), LATENT_EXPERTS, kInvalidSlot);
+  for (auto &tbl : impl_->slotTables) impl_->backend.releaseMemory(tbl);
   impl_->released = true;
   impl_->publishStatsLocked();
 }
@@ -1038,12 +1037,21 @@ void LatentExpertStore::release() {
 bool LatentExpertStore::restore(const metal::AllocationAdmission &admit) {
   const std::lock_guard lock(impl_->mutex);
   if (!impl_->released) return true;
+  const uint64_t tablesBytes = slotTableBytesFor(impl_->numLayers);
   const uint64_t floorArena = uint64_t{impl_->plan.floorSlots} * impl_->layout.slotStride;
   std::vector<metal::MetalBuffer> restored(impl_->plan.floorChunks);
-  const auto res = admit(floorArena, [&] {
-    for (uint32_t c = 0; c < impl_->plan.floorChunks; ++c) {
-      restored[c] = impl_->backend.allocateBuffer(uint64_t{impl_->plan.slotsPerChunk[c]} * impl_->layout.slotStride,
-                                                  metal::BufferStorage::Shared, "latent expert floor");
+  size_t restoredTables = 0;
+  const auto res = admit(tablesBytes + floorArena, [&] {
+    try {
+      for (; restoredTables < impl_->slotTables.size(); ++restoredTables)
+        impl_->backend.restoreMemory(impl_->slotTables[restoredTables]);
+      for (uint32_t c = 0; c < impl_->plan.floorChunks; ++c) {
+        restored[c] = impl_->backend.allocateBuffer(uint64_t{impl_->plan.slotsPerChunk[c]} * impl_->layout.slotStride,
+                                                    metal::BufferStorage::Shared, "latent expert floor");
+      }
+    } catch (...) {
+      while (restoredTables) impl_->backend.releaseMemory(impl_->slotTables[--restoredTables]);
+      throw;
     }
   });
   if (!res) throw metal::MetalAllocationError("latent expert floor restore", res.failure);

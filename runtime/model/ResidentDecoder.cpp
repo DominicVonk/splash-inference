@@ -192,6 +192,13 @@ struct ResidentDecoder::Sequence final {
     return sampling.presencePenalty || sampling.frequencyPenalty || sampling.repetitionPenalty != 1;
   }
 
+  // Only the first draw may open a block. It runs on the host before
+  // any draft rows, so the GPU always sees the post-opening mask.
+  bool canOpenThinking() const {
+    return !generated && !thinking && budget && budget->tokens && budget->start.size() == 1 &&
+           budget->start.front() == kThink;
+  }
+
   uint32_t allowMask() const {
     uint32_t m = TEXT_ALLOW_MASKED;
     if (!ignoreEos) m |= TEXT_ALLOW_END;
@@ -285,7 +292,13 @@ struct ResidentDecoder::Sequence final {
   }
 
   void accept(uint32_t token, ModelStepResult &result) {
-    if (token == kEndThink || stopsThinking(token)) thinking = false;
+    if (token == kThink && canOpenThinking()) {
+      // The cutoff uses output positions, but the opening spends no budget.
+      thinking = true;
+      if (budget->tokens < limit) ++budget->tokens;
+    } else if (stopsThinking(token)) {
+      thinking = false;
+    }
     if (hasPenalties()) ++counts[token];
     result.outputTokens.push_back(token);
     lookup.append(std::span<const uint32_t>(&token, 1));
@@ -299,7 +312,7 @@ struct ResidentDecoder::Sequence final {
 
   bool tokenAllowed(uint32_t id) const {
     if (id < kText && !(id == kEnd && !ignoreEos) && !(id == kEndThink && thinking) &&
-        !(tools && !thinking && (id == kCall || id == kArgs)))
+        !(id == kThink && canOpenThinking()) && !(tools && !thinking && (id == kCall || id == kArgs)))
       return false;
     return !constrained || (mask[id / 32] & (1u << (id % 32)));
   }
@@ -534,10 +547,9 @@ struct ResidentDecoder::Sequence final {
 };
 
 uint64_t ResidentDecoder::requiredBytes(const std::filesystem::path &directory, uint32_t context, uint32_t lanes,
-                                        bool quantizeTrunk, uint64_t expertMemoryBytes, bool externalDraft,
+                                        NemoLayout layout, uint64_t expertMemoryBytes, bool externalDraft,
                                         uint32_t imagePatches) {
-  return NemoChonk::requiredBytes(directory, context, lanes, quantizeTrunk, expertMemoryBytes, externalDraft,
-                                  imagePatches);
+  return NemoChonk::requiredBytes(directory, context, lanes, layout, expertMemoryBytes, externalDraft, imagePatches);
 }
 
 uint32_t ResidentDecoder::workspaceRows(uint32_t context, uint32_t lanes, bool streamedExperts) noexcept {
@@ -549,15 +561,17 @@ uint32_t ResidentDecoder::workspaceRows(uint32_t context, uint32_t lanes, bool s
 ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
                                  uint32_t imagePatches, uint32_t lanes, bool quantizeTrunk,
                                  NemoExpertStreaming expertStreaming,
-                                 std::optional<std::filesystem::path> draftDirectory)
+                                 std::optional<std::filesystem::path> draftDirectory,
+                                 metal::AllocationAdmission admit, bool int8Activations)
     : lanes_(lanes),
       commandRows_(prefillCommandRows(context, expertStreaming.memoryBytes != 0)),
       pages_(NemoChonk::poolPageCount(context, lanes)),
       maxCachedStates_(std::max<uint32_t>(8u, lanes * 2u)),
       liveStates_(std::make_shared<std::atomic<uint32_t>>(0)),
+      admit_(std::move(admit)),
       model_(backend, directory, context, workspaceRows(context, lanes, expertStreaming.memoryBytes != 0), imagePatches,
              lanes, quantizeTrunk, expertStreaming, std::move(draftDirectory),
-             prefillGroupChunks(context, expertStreaming.memoryBytes != 0)),
+             prefillGroupChunks(context, expertStreaming.memoryBytes != 0), int8Activations),
       laneOwner_(lanes) {
   telemetry_.visionArenaBytes = model_.visionArenaBytes();
   if (model_.hasPredictor() && !model_.hasExternalDraft()) {
@@ -569,17 +583,25 @@ ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesy
 ResidentDecoder::~ResidentDecoder() = default;
 
 uint64_t ResidentDecoder::bytesPerPage(kv::PageForm form) const noexcept {
-  return form == kv::PageForm::Full ? model_.pageBytes() : 0;
+  return form == kv::PageForm::Full ? model_.kvPageBytes() : 0;
 }
 
 metal::AllocationResult ResidentDecoder::allocateExtent(uint32_t extent, kv::PageForm form) {
   if (extent || allocated_ || form != kv::PageForm::Full) throw std::logic_error("invalid target extent");
+  if (model_.kvHistoryReleased()) {
+    try {
+      model_.restoreKvHistory(admit_);
+    } catch (const metal::MetalAllocationError &error) {
+      return error.failure();
+    }
+  }
   allocated_ = true;
   return {};
 }
 
 void ResidentDecoder::releaseExtent(uint32_t extent) {
   if (extent || !allocated_) throw std::logic_error("invalid target extent");
+  model_.releaseKvHistory();
   allocated_ = false;
 }
 
@@ -595,9 +617,9 @@ void ResidentDecoder::clearPages(std::span<const uint32_t> pages) {
 
 CommandLimits ResidentDecoder::commandLimits() const noexcept {
   return {.commandRows = commandRows_,
-          .lanesPastChunk = lanes_,
           .lanes = lanes_,
-          .streamsWeights = model_.streamsExperts()};
+          .streamsWeights = model_.streamsExperts(),
+          .residentRows = commandRows_};
 }
 
 StateAdmission ResidentDecoder::begin(const ModelRequest &request) {
@@ -635,7 +657,6 @@ StateAdmission ResidentDecoder::resume(const ModelRequest &request) {
   // loaded so cached prefixes can be restored regardless of decoding mode.
   model_.reset(model_.hasPredictor(), lane);
   model_.prepareImages(request, lane);
-  telemetry_.imageEncodes += request.images.size();
   laneOwner_[lane] = request.id;
   sequence.lane = lane;
   return {.lane = lane};
@@ -732,9 +753,30 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
       const uint32_t lane = *s.lane;
       step->results[i].consumedPromptTokens = item.tokenCount;
       step->results[i].capturedStates.reserve(item.stateCaptures.size());
-      workLanes.push_back({model_.length(lane), item.tokenCount, 0});
+      workLanes.push_back({model_.length(lane), item.tokenCount});
     }
-    step->timing.work = prefillWork(workLanes, 0, 1);
+    step->timing.work = prefillWork(workLanes);
+
+    for (const auto &item : items) {
+      const uint32_t lane = *sequences_.at(item.requestId)->lane;
+      const uint32_t images = model_.stagedImages(lane, item.logicalPosition + item.tokenCount);
+      for (uint32_t i = 0; i < images; ++i) {
+        auto began = std::make_shared<double>(0.0);
+        step->stages.push_back(Step::Stage{
+            .start =
+                [this, lane, began](metal::CommandCompletion stageCompletion) {
+                  *began = awakeMilliseconds();
+                  return model_.encodeImage(lane, std::move(stageCompletion));
+                },
+            .complete =
+                [this, lane, began, raw = step.get()](std::vector<ModelStepResult> &) {
+                  model_.finishImage(lane);
+                  ++telemetry_.imageEncodes;
+                  raw->timing.imageEncodeMilliseconds += awakeMilliseconds() - *began;
+                },
+        });
+      }
+    }
 
     auto enqueueStage = [&](std::vector<StageLane> lanesInStage, bool finalStage) {
       auto sharedLanes = std::make_shared<std::vector<StageLane>>(std::move(lanesInStage));
@@ -892,7 +934,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
   bool constrainedCycle = false;
   if (costLine_ && !continuing.empty()) {
     for (const auto &c : continuing) constrainedCycle = constrainedCycle || sequences_.at(c.requestId)->constrained;
-    std::vector<std::array<float, NemoChonk::predictionDepth>> laneChances(continuing.size());
+    std::vector<std::vector<float>> laneChances(continuing.size());
     std::vector<std::span<const float>> chances(continuing.size());
     std::vector<uint32_t> holds(continuing.size());
     for (size_t i = 0; i < continuing.size(); ++i) {
@@ -908,6 +950,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
                                  : 0u;
       const float rate = static_cast<float>(std::clamp(s.mtpAcceptEma, 0.05, 0.95));
       float chance = 1.0F;
+      laneChances[i].resize(depth);
       for (uint32_t d = 0; d < depth; ++d) {
         if (constrainedCycle) {
           chance *= rate;
@@ -920,14 +963,14 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
         }
         laneChances[i][d] = chance;
       }
-      chances[i] = std::span<const float>(laneChances[i].data(), depth);
+      chances[i] = laneChances[i];
       holds[i] = 1 + depth;
     }
     if (!constrainedCycle) {
       costDepth = rowCosts_->depths(chances, costLine_->line(static_cast<uint32_t>(continuing.size()), false),
                                     plan.cycleBoundMilliseconds);
     } else {
-      const StepCosts::Choice choice = costLine_->choose(chances, holds, constrainedCycle);
+      const StepCosts::Choice choice = costLine_->choose(laneChances, holds, constrainedCycle);
       for (size_t i = 0; i < continuing.size(); ++i)
         costDepth[i] = choice.floor > 0.0F ? static_cast<uint32_t>(std::ranges::count_if(
                                                  chances[i], [&](float chance) { return chance >= choice.floor; }))
@@ -943,7 +986,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     const uint32_t pageCap = std::min<uint32_t>(
         static_cast<uint32_t>(item.pageTable.size()) * kv::kPageTokens, model_.context());
     const uint32_t room = pageCap > usedNow + 1 ? (pageCap - usedNow - 1) : 0u;
-    uint32_t count = costLine_      ? std::min(costDepth[ci], room)
+    uint32_t count = costLine_       ? std::min(costDepth[ci], room)
                      : externalDraft ? std::min(s.externalProposals(activeLanes, model_.streamsExperts()), room)
                                      : 0u;
     uint32_t extCount = 0;
@@ -1127,7 +1170,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
       // A prompt-lookup lane verifies copied tokens without the predictor's
       // draft pass, so its cycle would price predictor depths too cheaply.
       if (costLine_ && !cycleFailed && !cycleLookup && cycleRows >= cycleLanes &&
-          cycleRows <= cycleLanes * CostLine::kBlockRows &&
+          cycleRows <= cycleLanes * StepCosts::kNarrowCap &&
           cycleTokens >= cycleLanes && cycleTokens <= cycleRows && cycleMilliseconds > 0.0) {
         costLine_->observe(cycleLanes, constrainedCycle, cycleRows, cycleTokens, cycleMilliseconds);
         if (!constrainedCycle) rowCosts_->observe(cycleLanes, cycleRows, cycleMilliseconds);

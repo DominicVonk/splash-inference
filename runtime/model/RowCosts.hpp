@@ -29,11 +29,11 @@ public:
   static constexpr double kWeight = 0.25;
 
   explicit RowCosts(uint32_t lanes)
-      : lanes_(lanes), width_(lanes * CostLine::kBlockRows), costs_(size_t{lanes} * width_), cycles_(lanes) {}
+      : lanes_(lanes), width_(lanes * StepCosts::kNarrowCap), costs_(size_t{lanes} * width_), cycles_(lanes) {}
 
   // A committed cycle of `lanes` lanes that verified `rows` rows in `milliseconds`.
   void observe(uint32_t lanes, uint32_t rows, double milliseconds) {
-    if (!lanes || lanes > lanes_ || rows < lanes || rows > lanes * CostLine::kBlockRows || !(milliseconds > 0.0))
+    if (!lanes || lanes > lanes_ || rows < lanes || rows > lanes * StepCosts::kNarrowCap || !(milliseconds > 0.0))
       return;
     Entry &e = entry(lanes, rows);
     e.milliseconds = e.samples ? e.milliseconds + kWeight * (milliseconds - e.milliseconds) : milliseconds;
@@ -51,7 +51,7 @@ public:
   // that verify every anchor and the draft rows with the best chances, the one
   // with the most expected tokens per millisecond, a row count priced by its
   // own samples or else by the line, and among equals the fewest rows; with no
-  // price, every row (CostLine's block). While a prompt waits (a finite
+  // price, every row (StepCosts::kNarrowCap). While a prompt waits (a finite
   // bound), a row count with no price or priced past the bound is passed over
   // rather than ending the search, since samples need not climb with rows: a
   // larger count priced within the bound, by its samples or the line, still

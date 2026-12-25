@@ -23,7 +23,12 @@ public:
   static constexpr bool imageRowSeparators = NemoChonk::imageRowSeparators;
   static constexpr uint32_t imagePatchPixels = NemoChonk::imagePatchPixels;
   using ExpertStreaming = NemoExpertStreaming;
-  static bool trunkIsQ8(const std::filesystem::path &directory) { return NemoChonk::trunkIsQ8(directory); }
+  static NemoLayout weightLayout(const std::filesystem::path &directory) {
+    return NemoChonk::weightLayout(directory);
+  }
+  static uint64_t packedExpertBytes(const std::filesystem::path &directory, bool externalDraft) {
+    return NemoChonk::packedExpertBytes(directory, externalDraft);
+  }
   static uint64_t minimumExpertMemoryBytes(const std::filesystem::path &directory) {
     return NemoChonk::minimumExpertMemoryBytes(directory);
   }
@@ -31,21 +36,21 @@ public:
     return NemoChonk::totalExpertMemoryBytes(directory);
   }
   static uint64_t nonExpertBytes(const std::filesystem::path &directory, uint32_t context, uint32_t lanes = 1,
-                                 bool quantizeTrunk = false, bool externalDraft = false, uint32_t imagePatches = 0,
+                                 NemoLayout layout = {}, bool externalDraft = false, uint32_t imagePatches = 0,
                                  bool streamedExperts = false) {
-    return NemoChonk::nonExpertBytes(directory, context, lanes, quantizeTrunk, externalDraft, imagePatches,
-                                     streamedExperts);
+    return NemoChonk::nonExpertBytes(directory, context, lanes, layout, externalDraft, imagePatches, streamedExperts);
   }
   static uint64_t requiredBytes(const std::filesystem::path &directory, uint32_t context, uint32_t lanes = 1,
-                                bool quantizeTrunk = false, uint64_t expertMemoryBytes = 0,
-                                bool externalDraft = false, uint32_t imagePatches = 0);
+                                NemoLayout layout = {}, uint64_t expertMemoryBytes = 0, bool externalDraft = false,
+                                uint32_t imagePatches = 0);
   // Rows the model's workspace holds: a prefill chunk, or a decode step of
   // every lane with its most verification rows, whichever is more.
   static uint32_t workspaceRows(uint32_t context, uint32_t lanes, bool streamedExperts) noexcept;
   ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
                   uint32_t imagePatches, uint32_t lanes = 1, bool quantizeTrunk = false,
                   NemoExpertStreaming expertStreaming = {},
-                  std::optional<std::filesystem::path> draftDirectory = std::nullopt);
+                  std::optional<std::filesystem::path> draftDirectory = std::nullopt,
+                  metal::AllocationAdmission admit = metal::admittedWithin, bool int8Activations = false);
   ~ResidentDecoder() override;
   [[nodiscard]] CommandLimits commandLimits() const noexcept override;
   [[nodiscard]] StateAdmission begin(const ModelRequest &request) override;
@@ -70,6 +75,7 @@ public:
   [[nodiscard]] ModelTelemetry telemetry() const noexcept { return telemetry_; }
   void preparePipelines() { model_.preparePipelines(); }
   WeightMemory &weightMemory() noexcept { return model_.weightMemory(); }
+  void setKvMemory(WeightMemory *kv) noexcept { model_.setKvMemory(kv); }
 
   uint32_t pageCount() const noexcept override { return pages_; }
   uint32_t extentPages() const noexcept override { return pages_; }
@@ -88,6 +94,7 @@ private:
   uint32_t maxCachedStates_;
   std::shared_ptr<std::atomic<uint32_t>> liveStates_;
   bool allocated_ = false;
+  metal::AllocationAdmission admit_;
   NemoChonk model_;
   // The measured cost of a decode cycle's rows (CostLine), which sets each
   // lane's built-in predictor depth; none with an external draft.

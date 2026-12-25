@@ -48,6 +48,14 @@ struct NemoProposalDist final {
   std::span<const float> probs;
 };
 
+struct NemoLayout final {
+  bool q8Trunk = false;
+  bool hasPredictor = true;
+  bool int8Activations = false;
+  bool mlxExperts = false;
+  bool isFlash = false;
+};
+
 struct NemoExpertStreaming final {
   // 0 disables streaming (all routed experts stay resident).
   uint64_t memoryBytes = 0;
@@ -88,7 +96,9 @@ public:
   static constexpr uint32_t imagePatchPixels = 14;
   static constexpr uint32_t streamedPrefillGroupChunks = 4;
   static bool isResidentRoot(const std::filesystem::path &root);
-  static bool trunkIsQ8(const std::filesystem::path &directory);
+  static NemoLayout weightLayout(const std::filesystem::path &directory);
+  // Resident MLX banks, including the embedded predictor only when loaded.
+  static uint64_t packedExpertBytes(const std::filesystem::path &directory, bool externalDraft);
   static std::string_view inspect(const std::filesystem::path &directory, bool vision);
   static void inspectGguf(const std::filesystem::path &targetHeaders, bool vision,
                           std::optional<gguf::WeightModes> *weights = nullptr);
@@ -97,19 +107,24 @@ public:
   static uint64_t minimumExpertMemoryBytes(const std::filesystem::path &directory);
   static uint64_t totalExpertMemoryBytes(const std::filesystem::path &directory);
   static uint64_t nonExpertBytes(const std::filesystem::path &directory, uint32_t context, uint32_t lanes = 1,
-                                 bool quantizeTrunk = false, bool externalDraft = false, uint32_t imagePatches = 0,
+                                 NemoLayout layout = {}, bool externalDraft = false, uint32_t imagePatches = 0,
                                  bool streamedExperts = false);
   static uint64_t requiredBytes(const std::filesystem::path &directory, uint32_t context, uint32_t lanes = 1,
-                                bool quantizeTrunk = false, uint64_t expertMemoryBytes = 0,
-                                bool externalDraft = false, uint32_t imagePatches = 0);
+                                NemoLayout layout = {}, uint64_t expertMemoryBytes = 0, bool externalDraft = false,
+                                uint32_t imagePatches = 0);
   static std::vector<uint32_t> dflashPrefillWarmupRows(const DeviceCapabilities &device, uint32_t maxRows);
   NemoChonk(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context, uint32_t chunk,
             uint32_t imagePatches = 0, uint32_t lanes = 1, bool quantizeTrunk = false,
             NemoExpertStreaming expertStreaming = {},
-            std::optional<std::filesystem::path> draftDirectory = std::nullopt, uint32_t prefillChunks = 1);
+            std::optional<std::filesystem::path> draftDirectory = std::nullopt, uint32_t prefillChunks = 1,
+            bool int8Activations = false);
   ~NemoChonk();
   void preparePipelines();
   WeightMemory &weightMemory() noexcept;
+  void setKvMemory(WeightMemory *kv) noexcept;
+  void releaseKvHistory();
+  void restoreKvHistory(const metal::AllocationAdmission &admit);
+  [[nodiscard]] bool kvHistoryReleased() const noexcept;
   [[nodiscard]] std::span<ElasticPool *const> pools() noexcept;
   [[nodiscard]] std::optional<ExpertStoreStats> expertStoreStats() const;
   [[nodiscard]] bool streamsExperts() const noexcept;
@@ -121,7 +136,17 @@ public:
   [[nodiscard]] uint32_t context() const noexcept;
   [[nodiscard]] uint32_t poolPages() const noexcept;
   void reset(bool predict = false, uint32_t lane = 0);
+  // Stages the images the lane's restored prefix does not cover: checks them
+  // and takes their pixels and memory, but encodes none. A few dozen encodes
+  // outlast the engine loop's stall budget, so each is a command of its own
+  // (encodeImage) ahead of the prefill that reaches the image.
   void prepareImages(const ModelRequest &request, uint32_t lane = 0);
+  // The staged images that begin before prompt position `end`.
+  [[nodiscard]] uint32_t stagedImages(uint32_t lane, uint32_t end) const;
+  // Encodes the lane's next staged image; finishImage follows its completion
+  // and lets go of the pixels.
+  [[nodiscard]] metal::CommandTicket encodeImage(uint32_t lane, metal::CommandCompletion completion = {});
+  void finishImage(uint32_t lane);
   void dropImages(uint32_t lane = 0);
   using DraftOptions = NemoDraftOptions;
   using LaneSubmit = NemoLaneSubmit;
@@ -137,8 +162,9 @@ public:
   void commit(uint32_t acceptedProposals, uint32_t lane = 0, bool copyLogits = true);
   void finishStep(uint32_t lane = 0, bool copyLogits = true);
   [[nodiscard]] std::span<const float> logits(uint32_t lane = 0) const;
-  [[nodiscard]] uint64_t pageBytes() const noexcept;
-  static uint64_t pageBytes(uint32_t targetSparseLayers);
+  static uint64_t pageBytes(uint32_t targetSparseLayers, NemoLayout layout = {});
+  static uint64_t pageBytes(NemoLayout layout = {});
+  [[nodiscard]] uint64_t kvPageBytes() const noexcept;
   [[nodiscard]] uint64_t stateSnapshotBytes() const noexcept;
   [[nodiscard]] uint64_t snapshotBytes() const noexcept;
   void captureState(uint32_t lane, std::span<uint8_t> dst) const;
