@@ -1,7 +1,9 @@
 #pragma once
 
+#include "model/LookupProposals.hpp"
 #include "model/Model.hpp"
 #include "model/NemoChonk.hpp"
+#include "model/RowCosts.hpp"
 #include "model/WeightMemory.hpp"
 
 #include <unordered_map>
@@ -82,6 +84,8 @@ private:
   bool allocated_ = false;
   metal::AllocationAdmission admit_;
   NemoChonk model_;
+  RowCosts<maximumLanes> rowCosts_;
+  LookupAcceptance lookupAcceptance_;
   std::vector<std::optional<uint64_t>> laneOwner_;
   std::unordered_map<uint64_t, std::unique_ptr<Sequence>> sequences_;
 };

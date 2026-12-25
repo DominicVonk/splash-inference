@@ -4,6 +4,7 @@
 #include "engine/KvPool.hpp"
 #include "metal/Allocation.hpp"
 #include "metal/abi/LatentExperts.h"
+#include "metal/abi/QuantTables.h"
 #include "Bfloat16.hpp"
 #include "model/DFlashDraft.hpp"
 #include "model/LatentExpertStore.hpp"
@@ -18,6 +19,7 @@
 #include "ops/SparseSelect.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -46,6 +48,13 @@ MetalBuffer zeros(MetalBackend &backend, uint64_t bytes) {
 }
 
 uint16_t *bits(MetalBuffer b) { return static_cast<uint16_t *>(b.contents()); }
+
+MetalBuffer halfScales(MetalBackend &backend, const MetalBuffer &bf16) {
+  auto result = sharedBuffer(backend, bf16.sizeBytes());
+  std::transform(bits(bf16), bits(bf16) + bf16.sizeBytes() / 2, static_cast<_Float16 *>(result.contents()),
+                 [](uint16_t scale) { return static_cast<_Float16>(widenBfloat16(scale)); });
+  return result;
+}
 
 // The last dense row and nine sparse rows span two pages. Only the newest
 // key and token zero carry nonzero values. A future key must never win.
@@ -397,6 +406,181 @@ void groupedExperts(MetalBackend &backend) {
   }
 }
 
+void int8ExpertPrefill(MetalBackend &backend) {
+  constexpr uint32_t rows = 64, first = 3, groupedRows = first + rows;
+  constexpr auto pairs = [] {
+    std::array<int8_t, 512> result{};
+    for (size_t i = 0; i < 256; ++i) {
+      result[2 * i] = kFP4Values[i & 15];
+      result[2 * i + 1] = kFP4Values[i >> 4];
+    }
+    return result;
+  }();
+  const auto grouped = zeros(backend, groupedRows * 4);
+  auto *routes = static_cast<uint32_t *>(grouped.contents());
+  for (uint32_t r = 0; r < rows; ++r) routes[first + r] = ((17 * r + 3) % rows) * LATENT_ROUTES + r % LATENT_ROUTES;
+  const auto tiles = zeros(backend, 3 * 16);
+  auto *desc = static_cast<uint32_t *>(tiles.contents());
+  desc[1] = 1;
+  desc[9] = first;
+  const auto hidden = zeros(backend, groupedRows * LATENT_HIDDEN * 2);
+  const auto scales = zeros(backend, groupedRows * 4);
+  auto *h = static_cast<int8_t *>(hidden.contents());
+  auto *a = static_cast<float *>(scales.contents());
+  const auto codes = zeros(backend, LATENT_W1_CODES_BYTES);
+  const auto exps = zeros(backend, LATENT_W1_SCALES_BYTES);
+  const auto bases = zeros(backend, LATENT_HIDDEN);
+  auto *packed = static_cast<uint8_t *>(codes.contents());
+  auto *exp = static_cast<uint8_t *>(exps.contents());
+  std::fill_n(exp, LATENT_W1_SCALES_BYTES, 124);
+  std::fill_n(static_cast<uint8_t *>(bases.contents()), LATENT_HIDDEN, 124);
+
+  // Shuffled tokens and nonzero W1 weights in the first and last K stages.
+  const auto tokens = zeros(backend, rows * LATENT_WIDTH);
+  const auto xs = zeros(backend, rows * 4);
+  auto *x = static_cast<int8_t *>(tokens.contents());
+  for (uint32_t t = 0; t < rows; ++t) {
+    x[t * LATENT_WIDTH] = int(t) - 32;
+    x[(t + 1) * LATENT_WIDTH - 1] = 127;
+    static_cast<float *>(xs.contents())[t] = t % 2 ? 0.125f : 0.0625f;
+  }
+  packed[LATENT_WIDTH / 2 - 1] = 0x70;
+  exp[LATENT_WIDTH / 32 - 1] += 3;
+  packed[LATENT_WIDTH / 2] = 1;
+  const auto groupedX = zeros(backend, (groupedRows + 64) * LATENT_WIDTH);
+  desc[10] = rows;
+  CommandGraph expand;
+  expand.add("latent_gather_int8", {tokens, grouped, groupedX}, {groupedRows, 1, 1}, {LATENT_WIDTH / 8, 1, 1});
+  expand.add("latent_expand_int8", {groupedX, codes, exps, grouped, tiles, hidden, bases, xs},
+             pairs, {LATENT_HIDDEN / LATENT_INT8_TILE, 1, 1}, {LATENT_INT8_TILE, 1, 1});
+  static_cast<void>(backend.submitCommandAsync(expand.dispatches()).wait());
+  for (uint32_t row = first; row < groupedRows; ++row) {
+    const uint32_t t = routes[row] / LATENT_ROUTES;
+    const float z = float(x[t * LATENT_WIDTH]) * static_cast<float *>(xs.contents())[t] / 16;
+    const float v = 16 * std::tanh(std::max(0.0f, z) / 16);
+    require(bits(hidden)[row * LATENT_HIDDEN + 1] == roundBfloat16(v * v), "W1 gathered the wrong token");
+  }
+  CommandGraph quantize;
+  quantize.add("latent_quantize_hidden", {hidden, scales}, {groupedRows, 1, 1}, {32, 1, 1});
+  static_cast<void>(backend.submitCommandAsync(quantize.dispatches()).wait());
+  for (uint32_t row = first; row < groupedRows; ++row)
+    require(h[row * LATENT_HIDDEN * 2] == 127 && a[row] > 0, "W1 lost the peak from the last K stage");
+
+  // Dyadic activation scales and sparse weights keep every reference partial
+  // exactly representable. Check both ends of the row and a channel without corrections.
+  constexpr uint32_t channel = 346, blocks = LATENT_HIDDEN / 32;
+  constexpr uint8_t tail[] = {0, 1, 2, 3, 5, 127};
+  const auto exceptions = sharedBuffer(backend, sizeof(tail));
+  std::memcpy(exceptions.contents(), tail, sizeof(tail));
+  const auto jobs = sharedBuffer(backend, sizeof(LatentInt8Correction));
+  *static_cast<LatentInt8Correction *>(jobs.contents()) = {channel, 0, std::size(tail)};
+  const auto starts = zeros(backend, 2 * 4);
+  auto *range = static_cast<uint32_t *>(starts.contents());
+  range[0] = first;
+  std::fill_n(packed, LATENT_W2_CODES_BYTES, 0);
+  std::fill_n(exp, LATENT_W2_SCALES_BYTES, 124);
+  for (uint32_t c : {channel, channel + 1}) {
+    for (uint32_t b : {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 68u, 126u, 127u}) {
+      const uint32_t block = c * blocks + b;
+      exp[block] += b % 4;
+      packed[block * 16] = 0x7f;
+      packed[block * 16 + 9] = 0x23;
+      packed[block * 16 + 15] = 0xc5;
+    }
+  }
+  for (uint32_t b : tail) exp[channel * blocks + b] = 123 - b % 2;
+  for (uint32_t row = first; row < groupedRows; ++row) {
+    a[row] = row % 2 ? 0.125f : 0.0625f;
+    for (uint32_t k = 0; k < LATENT_HIDDEN; ++k)
+      h[row * LATENT_HIDDEN * 2 + k] = (row * 13 + k * 29) % 128;
+  }
+  const auto out = zeros(backend, rows * LATENT_ROUTES * LATENT_WIDTH * 4);
+  auto *actual = static_cast<float *>(out.contents());
+  for (uint32_t live : {7u, 11u, 23u, 39u, 51u, rows}) {
+    desc[10] = live;
+    range[1] = first + live;
+    CommandGraph contract;
+    contract.add("latent_contract_int8", {hidden, codes, exps, grouped, tiles, out, bases, scales},
+                 pairs, {LATENT_WIDTH / LATENT_INT8_TILE, 1, 1}, {LATENT_INT8_TILE, 1, 1});
+    contract.add("latent_correct_int8", {hidden, codes, exps, grouped, starts, out, jobs, exceptions, scales},
+                 pairs, {1, 1, 1}, {32, 1, 1});
+    static_cast<void>(backend.submitCommandAsync(contract.dispatches()).wait());
+    for (uint32_t r = first; r < first + live; ++r) {
+      for (uint32_t c : {channel, channel + 1}) {
+        float reference = 0;
+        for (uint32_t k = 0; k < LATENT_HIDDEN; ++k) {
+          const uint8_t pair = packed[(c * LATENT_HIDDEN + k) / 2];
+          const int q = kFP4Values[(pair >> ((k % 2) * 4)) & 15];
+          const float w = std::ldexp(float(q), int(exp[c * blocks + k / 32]) - 128);
+          reference += w * h[r * LATENT_HIDDEN * 2 + k] * a[r];
+        }
+        require(actual[routes[r] * LATENT_WIDTH + c] == reference, "W2 or exceptional correction mismatch");
+      }
+    }
+  }
+}
+
+void ffnPrefill(MetalBackend &backend) {
+  constexpr uint32_t width = 256;
+  const auto weights = sharedBuffer(backend, width * width * 2);
+  const auto codes = sharedBuffer(backend, width * width);
+  const auto scales = sharedBuffer(backend, width * width / 16);
+  std::mt19937 rng(3184);
+  for (uint32_t i = 0; i < width * width; ++i) {
+    bits(weights)[i] = roundBfloat16(float(int(rng() % 1001) - 500) / 2048);
+    static_cast<int8_t *>(codes.contents())[i] = int(rng() % 255) - 127;
+    if (i % 32 == 0) bits(scales)[i / 32] = roundBfloat16(float(1 + rng() % 255) / 65536);
+  }
+  const splash::ops::TextMatrix bf16{weights, width, width}, q8{codes, width, width, scales};
+  const splash::ops::TextMatrix q8Half{codes, width, width, halfScales(backend, scales), true};
+  for (uint32_t rows : {15u, 65u, 129u}) {
+    const bool int8 = rows == 129;
+    if (int8 && backend.capabilities().gpuClass() < splash::GpuClass::Apple10) continue;
+    splash::ops::HybridText text(backend, rows, 128, int8);
+    const uint32_t bytes = rows * width * 2;
+    const auto ref = sharedBuffer(backend, bytes);
+    const auto addRef = sharedBuffer(backend, bytes);
+    const auto add = sharedBuffer(backend, bytes);
+    for (uint32_t i = 0; i < rows * width; ++i)
+      bits(text.input)[i] = roundBfloat16(float(int(rng() % 4097) - 2048) / 1024);
+    for (const auto &m : {bf16, q8, q8Half}) {
+      for (uint32_t i = 0; i < rows * width; ++i)
+        bits(addRef)[i] = bits(add)[i] = roundBfloat16(float(int(rng() % 257) - 128) / 64);
+      CommandGraph graph;
+      text.project(graph, m, text.input, ref, rows);
+      graph.add("shared_routed_sum", {addRef, ref}, {rows, 1, 1});
+      graph.add("clamped_squared_relu", {ref}, {rows, 1, 1});
+      const auto before = graph.dispatches().size();
+      text.dense(graph, m, bf16, rows);
+      require(graph.dispatches().size() == before + (int8 && m.isQ8() ? 3 : 2), "unfused FFN prefill");
+      const TextProjectionParams p{width, width, rows};
+      if (!m.isQ8()) {
+        graph.add("text_project_bf16_add_r64", {text.input, weights, add}, p,
+                  {width / 128, (rows + 63) / 64, 1}, {128, 1, 1});
+      } else if (int8) {
+        const uint32_t storage = (rows + TEXT_INT8_ROWS - 1) / TEXT_INT8_ROWS * TEXT_INT8_ROWS;
+        const auto x = sharedBuffer(backend, storage * width);
+        const auto xs = sharedBuffer(backend, storage * width / 16);
+        graph.add("text_quantize_x_per64", {text.input, x, xs}, TextInt8QuantParams{rows, width, storage, 0},
+                  {width / 128, storage / 8, 1});
+        graph.add(m.fp16Scales ? "text_project_q8_add_r128_int8_f16" : "text_project_q8_add_r128_int8",
+                  {x, xs, codes, m.scales, add},
+                  TextInt8GemmParams{rows, width, width, 2},
+                  {width / TEXT_INT8_TILE_N * ((rows + TEXT_INT8_TILE_M - 1) / TEXT_INT8_TILE_M), 1, 1});
+      } else {
+        const uint32_t tile = rows < 32 ? 16 : 64;
+        const char *kernel = m.fp16Scales ? (tile == 16 ? "text_project_q8_add_r16_f16" : "text_project_q8_add_r64_f16")
+                                          : (tile == 16 ? "text_project_q8_add_r16" : "text_project_q8_add_r64");
+        graph.add(kernel, {text.input, codes, m.scales, add}, p,
+                  {width / 64, (rows + tile - 1) / tile, 1}, {128, 1, 1});
+      }
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+      require(!std::memcmp(ref.contents(), text.delta.packed.contents(), bytes), "FFN prefill ReLU2 rounding changed");
+      require(!std::memcmp(addRef.contents(), add.contents(), bytes), "routed prefill add rounding changed");
+    }
+  }
+}
+
 // A long projection and two shorter ones must round the same non-power-of-two
 // scales identically. The last row tile is partial and delta's output is live.
 void q8Prefill(MetalBackend &backend, bool int8Activations) {
@@ -443,6 +627,51 @@ void q8Prefill(MetalBackend &backend, bool int8Activations) {
     require(std::equal(out, out + rows * outputs, bits(expected)), "Q8 prefill depends on chunk boundaries");
     require(std::all_of(out + rows * outputs, out + padded * outputs, [](auto v) { return v == 0xffff; }),
             "Q8 prefill wrote past the final row");
+  }
+}
+
+void q8VerifyHead(MetalBackend &backend) {
+  constexpr uint32_t rows = 64, inputs = 256, outputs = 128;
+  splash::ops::HybridText ht(backend, rows, 64);
+  const auto x = sharedBuffer(backend, rows * inputs * 2);
+  const auto codes = sharedBuffer(backend, outputs * inputs);
+  const auto scales = sharedBuffer(backend, outputs * inputs / 16);
+  const auto logits = sharedBuffer(backend, rows * outputs * 4);
+  const splash::ops::TextMatrix head{codes, outputs, inputs, scales};
+  auto *input = bits(x), *scale = bits(scales);
+  auto *q = static_cast<int8_t *>(codes.contents());
+  auto *out = static_cast<float *>(logits.contents());
+  std::mt19937 rng(196);
+  for (uint32_t i = 0; i < rows * inputs; ++i) input[i] = roundBfloat16(float(int(rng() % 17) - 8) / 16);
+  for (uint32_t i = 0; i < outputs * inputs; ++i) q[i] = int(rng() % 255) - 127;
+  for (uint32_t i = 0; i < outputs * inputs / 32; ++i) scale[i] = roundBfloat16(float(1 + rng() % 7) / 256);
+  // The tiles round weights, not logits, to BF16. These small dyadic
+  // products sum exactly in FP32, independent of reduction order.
+  std::vector<float> ref(rows * outputs);
+  for (uint32_t r = 0; r < rows; ++r)
+    for (uint32_t c = 0; c < outputs; ++c)
+      for (uint32_t k = 0; k < inputs; ++k) {
+        const uint32_t i = c * inputs + k;
+        const float w = widenBfloat16(roundBfloat16(q[i] * widenBfloat16(scale[i / 32])));
+        ref[r * outputs + c] += widenBfloat16(input[r * inputs + k]) * w;
+      }
+  const splash::ops::TextMatrix halfHead{codes, outputs, inputs, halfScales(backend, scales), true};
+  for (const auto &matrix : {head, halfHead}) {
+    for (uint32_t n : {9u, 16u, 17u, 21u, 24u, 28u, 32u, 64u}) {
+      std::fill_n(out, rows * outputs, -INFINITY);
+      CommandGraph graph;
+      // The 9-row view fits exactly one m16 tile even when tuning the m64 threshold.
+      ht.project(graph, matrix, n == 9 ? backend.view(x, 0, 16 * inputs * 2) : x, logits, n, true);
+      const auto steps = graph.dispatches();
+      const auto &name = steps.front().pipelineName;
+      const char *m16 = matrix.fp16Scales ? "text_project_q8_m16_f32_f16" : "text_project_q8_m16_f32";
+      const char *m64 = matrix.fp16Scales ? "text_project_q8_m64_f32_f16" : "text_project_q8_m64_f32";
+      require(name == m16 || (n != 9 && name == m64), "verify head fell back to eight-row projection");
+      static_cast<void>(backend.submitCommandAsync(steps).wait());
+      require(std::equal(out, out + n * outputs, ref.begin()), "tiled verify logits differ from rounded Q8 weights");
+      require(std::all_of(out + n * outputs, out + rows * outputs, [](float v) { return v == -INFINITY; }),
+              "verify head wrote padded rows");
+    }
   }
 }
 
@@ -1226,9 +1455,9 @@ void multiRequestKernels(MetalBackend &backend) {
 
 // Verify HybridText::attention produces identical row-0 output across split
 // boundaries whether run as 1-row decode, 4-row speculative verification, or
-// ragged multi-lane batches (both FP8 Target and BF16 Prediction caches).
+// ragged multi-lane batches with FP8, BF16 and group-128 Q8 caches.
 void attentionSplitBoundaryParity(MetalBackend &backend, bool int8Index) {
-  constexpr uint32_t kLaneCtx = 2176u;
+  constexpr uint32_t kLaneCtx = 16384u;
   constexpr uint32_t kTotalCtx = kLaneCtx * 2u;
   constexpr uint32_t kPage = SPLASH_TARGET_KV_BLOCK_TOKENS;
   constexpr uint32_t kLanePages = (kLaneCtx + kPage - 1u) / kPage;
@@ -1284,7 +1513,7 @@ void attentionSplitBoundaryParity(MetalBackend &backend, bool int8Index) {
     w.qHeads = {qh, qhOut, WIDE_WIDTH};
   }
 
-  splash::ops::HybridText ht(backend, 16, kTotalCtx, int8Index);
+  splash::ops::HybridText ht(backend, 64, kTotalCtx, int8Index);
   const auto pages0 = sharedBuffer(backend, kLanePages * 4);
   const auto pages1 = sharedBuffer(backend, kLanePages * 4);
   for (uint32_t i = 0; i < kLanePages; ++i) {
@@ -1308,6 +1537,14 @@ void attentionSplitBoundaryParity(MetalBackend &backend, bool int8Index) {
       sharedBuffer(backend, kTotalCtx * SPARSE_INDEX_WIDTH),
       sharedBuffer(backend, kTotalCtx * SparseHistory::indexScaleBytes(int8Index)),
   };
+  splash::ops::SparseHistory q8Cache{
+      sharedBuffer(backend, kTotalCtx * SPARSE_MQA_WIDTH),
+      sharedBuffer(backend, kTotalCtx * 4u),
+      sharedBuffer(backend, kTotalCtx * SPARSE_MQA_WIDTH),
+      sharedBuffer(backend, kTotalCtx * 4u),
+      sharedBuffer(backend, kTotalCtx * SPARSE_INDEX_WIDTH),
+      sharedBuffer(backend, kTotalCtx * SparseHistory::indexScaleBytes(int8Index)),
+  };
   {
     auto rawK = sharedBuffer(backend, kTotalCtx * SPARSE_MQA_WIDTH * 2u);
     auto rawV = sharedBuffer(backend, kTotalCtx * SPARSE_MQA_WIDTH * 2u);
@@ -1322,7 +1559,11 @@ void attentionSplitBoundaryParity(MetalBackend &backend, bool int8Index) {
           SparseRows{0, kTotalCtx, SPARSE_MQA_WIDTH, 1, 0}, {kTotalCtx * SPARSE_MQA_WIDTH / 128u, 1, 1}, {128, 1, 1});
     g.add("sparse_quantize_fp8", {rawV, targetCache.values, targetCache.valueScales, ht.pages},
           SparseRows{0, kTotalCtx, SPARSE_MQA_WIDTH, 1, 0}, {kTotalCtx * SPARSE_MQA_WIDTH / 128u, 1, 1}, {128, 1, 1});
-    for (const auto *cache : {&targetCache, &predCache})
+    g.add("sparse_quantize_q8", {rawK, q8Cache.keys, q8Cache.keyScales, ht.pages},
+          SparseRows{0, kTotalCtx, SPARSE_MQA_WIDTH, 1, 0}, {kTotalCtx * SPARSE_MQA_WIDTH / 128u, 1, 1}, {128, 1, 1});
+    g.add("sparse_quantize_q8", {rawV, q8Cache.values, q8Cache.valueScales, ht.pages},
+          SparseRows{0, kTotalCtx, SPARSE_MQA_WIDTH, 1, 0}, {kTotalCtx * SPARSE_MQA_WIDTH / 128u, 1, 1}, {128, 1, 1});
+    for (const auto *cache : {&targetCache, &predCache, &q8Cache})
       g.add(int8Index ? "quantize_index_k" : "sparse_quantize_fp8",
             {rawIK, cache->index, cache->indexScales, ht.pages}, SparseRows{0, kTotalCtx, SPARSE_INDEX_WIDTH, 1, 0},
             {kTotalCtx, 1, 1}, {int8Index ? 32u : 128u, 1, 1});
@@ -1334,8 +1575,9 @@ void attentionSplitBoundaryParity(MetalBackend &backend, bool int8Index) {
   std::vector<uint16_t> refRow(WIDE_WIDTH);
 
   // 1. Single-lane 1-row decode vs 4-row speculative verify across split boundaries.
-  for (const auto pass : {splash::ops::SparsePass::Target, splash::ops::SparsePass::Prediction}) {
-    const auto &cache = pass == splash::ops::SparsePass::Target ? targetCache : predCache;
+  using splash::ops::SparsePass;
+  for (const auto &[pass, cache] : {std::pair{SparsePass::Target, targetCache}, std::pair{SparsePass::Prediction, predCache},
+                                    std::pair{SparsePass::Target, q8Cache}, std::pair{SparsePass::Prediction, q8Cache}}) {
     for (uint32_t pos : {63u, 124u, 125u, 126u, 127u, 128u, 188u, 190u, 252u, 254u, 255u, 510u, 1022u, 2046u,
                          2047u, 2048u, 2079u}) {
       std::memcpy(ht.input.contents(), inRows.contents(), WIDE_WIDTH * 2u);
@@ -1360,12 +1602,12 @@ void attentionSplitBoundaryParity(MetalBackend &backend, bool int8Index) {
   }
 
   // 2. Multi-lane batched attention with ragged lengths and totalRows = 8 (previously halved mqaSplits).
-  for (uint32_t pos0 : {126u, 255u, 2047u, 2048u, 2079u}) {
+  auto checkBatch = [&](const SparseHistory &cache, SparsePass pass, uint32_t pos0, uint32_t pos1) {
     std::memcpy(ht.input.contents(), inRows.contents(), WIDE_WIDTH * 2u);
     const splash::ops::AttentionLane solo{0u, 1u, pos0, pages0};
     {
       CommandGraph gSolo;
-      ht.attention(gSolo, w, targetCache, {&solo, 1}, splash::ops::SparsePass::Target);
+      ht.attention(gSolo, w, cache, {&solo, 1}, pass);
       static_cast<void>(backend.submitCommandAsync(gSolo.dispatches()).wait());
     }
     std::memcpy(refRow.data(), ht.update.contents(), WIDE_WIDTH * 2u);
@@ -1373,16 +1615,134 @@ void attentionSplitBoundaryParity(MetalBackend &backend, bool int8Index) {
     std::memcpy(ht.input.contents(), inRows.contents(), 8u * WIDE_WIDTH * 2u);
     const std::array<splash::ops::AttentionLane, 2> batch = {{
         {0u, 4u, pos0, pages0},
-        {4u, 4u, 2047u, pages1},
+        {4u, 4u, pos1, pages1},
     }};
     {
       CommandGraph gBatch;
-      ht.attention(gBatch, w, targetCache, batch, splash::ops::SparsePass::Target);
+      ht.attention(gBatch, w, cache, batch, pass);
       static_cast<void>(backend.submitCommandAsync(gBatch.dispatches()).wait());
     }
     require(!std::memcmp(refRow.data(), ht.update.contents(), WIDE_WIDTH * 2u),
             "batched multi-lane attention changed row-0 output across a split boundary");
+  };
+  for (uint32_t pos0 : {126u, 255u, 2047u, 2048u, 2079u}) {
+    checkBatch(targetCache, SparsePass::Target, pos0, 2047u);
+    checkBatch(q8Cache, SparsePass::Target, pos0, 2047u);
+    checkBatch(q8Cache, SparsePass::Prediction, pos0, 2047u);
   }
+  checkBatch(q8Cache, SparsePass::Prediction, 0u, 0u);
+
+  // A dense prefix, partial four-row groups and a second batch after 31
+  // rows. Exercise the actual score/select dispatches against read-only
+  // pages so the lanes can share two fixtures without overwriting them.
+  const std::array<splash::ops::AttentionLane, 6> lanes = {{
+      {0, 8, 2046, pages0}, {8, 8, 2109, pages1}, {16, 8, 2048, pages0},
+      {24, 7, 2047, pages1}, {31, 8, 2077, pages0}, {39, 9, 2111, pages1},
+  }};
+  CommandGraph q8;
+  ht.attention(q8, w, q8Cache, lanes, SparsePass::Prediction);
+  uint32_t appends = 0, reads = 0;
+  for (const auto &step : q8.dispatches()) {
+    if (step.pipelineName == "sparse_quantize_q8_batch") ++appends;
+    if (step.pipelineName == "sparse_mqa_split_q8_batch") {
+      require(step.threadgroups.y == (reads ? 17u : 31u) && step.threadgroups.x == 256u / step.threadgroups.y,
+              "Q8 batch split used the wrong group size");
+      ++reads;
+    }
+  }
+  require(appends == 4 && reads == 2, "Q8 append or MQA missed a sparse batch");
+  CommandGraph graph;
+  ht.attention(graph, w, predCache, lanes, splash::ops::SparsePass::Prediction);
+  auto *codes = static_cast<uint8_t *>(predCache.index.contents());
+  std::fill_n(codes, kTotalCtx * SPARSE_INDEX_WIDTH, 0);
+  if (int8Index)
+    std::fill_n(static_cast<_Float16 *>(predCache.indexScales.contents()), kTotalCtx, 1.0F);
+  else
+    std::fill_n(static_cast<uint8_t *>(predCache.indexScales.contents()), kTotalCtx, 127u);
+  // On pages0 only, every sparse key outranks the tied prefix. On pages1
+  // all keys tie. Predictor key k occupies physical slot k+1.
+  for (uint32_t k = SPARSE_KEYS; k + 1 < kLaneCtx; ++k)
+    codes[(k + 1) * SPARSE_INDEX_WIDTH] = int8Index ? 1u : 0x38u;
+  const auto dispatches = graph.dispatches();
+  uint32_t batches = 0, splits = 0;
+  for (size_t i = 0; i < dispatches.size(); ++i) {
+    const auto &score = dispatches[i];
+    if (score.pipelineName == "sparse_mqa_split_bf16_batch") {
+      require(score.threadgroups.x == 256u / score.threadgroups.y, "verify MQA did not reuse all split slots");
+      ++splits;
+    }
+    if (score.pipelineName != (int8Index ? "sparse_token_scores_verify_i8" : "sparse_token_scores_verify")) continue;
+    const auto &select = dispatches[i + 1];
+    require(select.pipelineName == "sparse_select_tokens_batch", "verify scores lost their batched selection");
+    const auto &params = *static_cast<const SparseBatchSelectParams *>(select.bytes[0].data);
+    auto *queries = bits(score.buffers[0].buffer), *heads = bits(score.buffers[3].buffer);
+    std::fill_n(queries, 48 * kIndex, 0);
+    std::fill_n(heads, 48 * SPARSE_INDEX_HEADS, 0);
+    for (uint32_t r = 0; r < 48; ++r) {
+      queries[r * kIndex] = roundBfloat16(r + 1);
+      heads[r * SPARSE_INDEX_HEADS] = roundBfloat16(1);
+    }
+    const auto *scores = static_cast<const float *>(score.buffers[4].buffer.contents());
+    const auto *positions = static_cast<const uint32_t *>(select.buffers[1].buffer.contents());
+    static_cast<void>(backend.submitCommandAsync(dispatches.subspan(i, 2)).wait());
+    uint32_t s = 0, runs = 0;
+    for (const auto &lane : lanes) {
+      if ((lane.rowOffset < 31) != (batches == 0)) continue;
+      const uint32_t dense = lane.position < SPARSE_KEYS ? SPARSE_KEYS - lane.position : 0;
+      runs += (lane.rows - dense + 3) / 4;
+      for (uint32_t r = dense; r < lane.rows; ++r, ++s) {
+        const uint32_t row = lane.rowOffset + r, length = lane.position + r + 1;
+        require(params.lengths[s] == length && params.dst_rows[s] == row, "wrong compact verify row");
+        const auto *values = scores + s * params.score_stride;
+        const bool positive = lane.pages.sameView(pages0);
+        require(std::abs(values[length - 1] - (positive ? (row + 1) / std::sqrt(512.0F) : 0.0F)) < 1e-5F,
+                "verify query used another row or page table");
+        for (uint32_t k = length; k < params.score_stride; ++k)
+          require(values[k] == -INFINITY, "future key escaped the verify mask");
+        const uint32_t winners = positive ? length - SPARSE_KEYS : 0;
+        for (uint32_t k = 0; k < SPARSE_KEYS; ++k)
+          require(positions[row * SPARSE_KEYS + k] == (k < SPARSE_KEYS - winners ? k : k + winners),
+                  "verify causal selection or tie ordering changed");
+      }
+    }
+    require(score.threadgroups.y == runs && select.threadgroups.x == s, "wrong same-lane verification grouping");
+    if (batches == 0) {
+      // Poison key 2049. It is live for the second query in the shared
+      // tile, but the first must still write the causal sentinel.
+      constexpr uint32_t slot = SPARSE_KEYS + 2;
+      if (int8Index)
+        static_cast<_Float16 *>(predCache.indexScales.contents())[slot] = INFINITY;
+      else
+        static_cast<uint8_t *>(predCache.indexScales.contents())[slot] = 255u;
+      static_cast<void>(backend.submitCommandAsync(dispatches.subspan(i, 1)).wait());
+      require(scores[SPARSE_KEYS + 1] == -INFINITY, "non-finite future key leaked into a verify row");
+      if (int8Index)
+        static_cast<_Float16 *>(predCache.indexScales.contents())[slot] = 1.0F;
+      else
+        static_cast<uint8_t *>(predCache.indexScales.contents())[slot] = 127u;
+    }
+    ++batches;
+  }
+  require(batches == 2 && splits == 2, "verification fell back to serial per-lane attention");
+
+  // At 32K, 31 verify rows fit a single MQA group but need two INT8
+  // score tiles. The second tile starts inside the third lane.
+  const std::array<splash::ops::AttentionLane, 4> longLanes = {{
+      {0, 7, kTotalCtx - 7, ht.pages}, {7, 8, kTotalCtx - 8, ht.pages},
+      {15, 8, kTotalCtx - 8, ht.pages}, {23, 8, kTotalCtx - 8, ht.pages},
+  }};
+  CommandGraph wide;
+  ht.attention(wide, w, q8Cache, longLanes, SparsePass::Target);
+  uint32_t selected = 0, tiles = 0, mqa = 0;
+  for (const auto &step : wide.dispatches()) {
+    if (step.pipelineName == "sparse_mqa_split_q8_batch") ++mqa;
+    if (step.pipelineName != "sparse_select_hist_batch") continue;
+    const auto &params = *static_cast<const SparseBatchSelectParams *>(step.bytes[0].data);
+    for (uint32_t r = 0; r < step.threadgroups.y; ++r)
+      require(params.dst_rows[r] == selected++, "a score tile lost or repeated a verify row");
+    ++tiles;
+  }
+  require(mqa == 1 && selected == 31 && tiles == (int8Index ? 2u : 1u), "wrong long-context verify tiling");
 }
 
 void streamedExperts(MetalBackend &backend) {
@@ -1545,6 +1905,66 @@ void streamedExperts(MetalBackend &backend) {
     populateLayer(0);
     runResident(1, wBase.bias, refL0R1);
     runResident(4, wBase.bias, refL0R4);
+    {
+      // Reuse the resident weights for a packed delta mixer, shared FFN and
+      // shortcut. Compare the in-place update across both sides of the join.
+      using splash::ops::DeltaProduct;
+      splash::ops::DeltaProductWeights mixer;
+      splash::ops::DeltaProductState state;
+      for (size_t i = 0; i < DeltaProduct::widths.size(); ++i) {
+        const uint32_t width = DeltaProduct::widths[i];
+        mixer.convolution[i] = sharedBuffer(backend, width * GDP_TAPS * 2);
+        fillBf(mixer.convolution[i], 1.0F / 128);
+        state.history[i] = sharedBuffer(backend, width * (GDP_TAPS - 1) * 2);
+      }
+      mixer.logA = zeros(backend, GDP_HEADS * 2);
+      mixer.bias = zeros(backend, GDP_HEADS * 2);
+      mixer.norm = sharedBuffer(backend, GDP_OUTPUT * 2);
+      std::fill_n(bits(mixer.norm), GDP_OUTPUT, roundBfloat16(1));
+      state.memory = sharedBuffer(backend, DeltaProduct::stateBytes);
+      const auto packed = sharedBuffer(backend, 64 * GDP_PACKED_WIDTH * 2);
+      fillBf(packed);
+      const splash::ops::TextMatrix output{sharedBuffer(backend, WIDE_WIDTH * GDP_OUTPUT * 2), WIDE_WIDTH, GDP_OUTPUT};
+      fillBf(output.values, 1.0F / 256);
+      for (uint32_t rows : {1u, 4u, 9u, 17u, 32u, 64u}) {
+        std::vector<uint16_t> expected(rows * WIDE_WIDTH);
+        for (bool parallel : {false, true}) {
+          for (const auto &h : state.history) std::memset(h.contents(), 0, h.sizeBytes());
+          std::memset(state.memory.contents(), 0, state.memory.sizeBytes());
+          std::memcpy(ht.delta.packed.contents(), packed.contents(), rows * GDP_PACKED_WIDTH * 2);
+          std::memcpy(ht.shortcut.contents(), inShortcut.contents(), rows * WIDE_WIDTH * 2);
+          CommandGraph g;
+          auto shared = [&] {
+            DeltaProduct::add(g, mixer, state, ht.delta, rows);
+            ht.project(g, output, ht.delta.output, ht.input, rows);
+            ht.dense(g, denseUp, denseDown, rows);
+          };
+          if (parallel)
+            g.concurrent(shared);
+          else
+            shared();
+          ht.routed(g, wRes, rows);
+          const auto steps = g.dispatches();
+          bool paired = false;
+          for (size_t i = 1; i < steps.size(); ++i) {
+            if (!steps[i].concurrentWithPrevious) continue;
+            paired = true;
+            require(!steps[i - 1].concurrentWithPrevious, "concurrent decode lost an in-chain dependency");
+            for (const auto &a : steps[i - 1].buffers)
+              for (const auto &b : steps[i].buffers)
+                require(!a.buffer.overlaps(b.buffer, a.buffer.sizeBytes(), b.buffer.sizeBytes()),
+                        "concurrent decode dispatches alias");
+          }
+          require(paired == parallel && !g.hasConcurrentWork() && !steps.back().concurrentWithPrevious,
+                  "routed output did not join both decode branches");
+          static_cast<void>(backend.submitCommandAsync(steps).wait());
+          if (!parallel)
+            std::memcpy(expected.data(), ht.update.contents(), expected.size() * 2);
+          else
+            require(std::equal(expected.begin(), expected.end(), bits(ht.update)), "concurrent decode parity failed");
+        }
+      }
+    }
     runResident(131, wBase.bias, refL0R131);
     runResident(131, biasExtra, refL0R131Extra);
     populateLayer(1);
@@ -1843,12 +2263,35 @@ void streamedExperts(MetalBackend &backend) {
   require(!store.stats().failure.empty(), "source validation failure was not latched");
 }
 
+// Exercise the resident prefill graph, including its indirect grids, aliased
+// scratch and ordered route reduction.
+void verifyInt8Prefill(MetalBackend &backend, const std::filesystem::path &directory) {
+  using splash::model::NemoChonk;
+  NemoChonk model(backend, directory, 256, 256, 0, 1, true, {}, std::nullopt, 1, true);
+  model.preparePipelines();
+  backend.beginServing();
+  const auto before = backend.pipelinesCreatedWhileServing();
+  std::array<uint32_t, 129> prompt;
+  std::iota(prompt.begin(), prompt.end(), 1024u);
+  model.reset();
+  const auto first = model.append(prompt);
+  const std::vector<float> expected(first.begin(), first.end());
+  require(std::ranges::all_of(expected, [](float v) { return std::isfinite(v); }), "nonfinite INT8 prefill logits");
+  model.reset();
+  const auto next = model.append(prompt);
+  require(std::ranges::equal(expected, next), "INT8 prefill logits changed on replay");
+  require(backend.pipelinesCreatedWhileServing() == before, "INT8 prefill compiled a pipeline after warmup");
+}
+
 // A rejected batch must leave the prediction lane available for a retry.
 // Its four verification rows share a gather with an unfinished prefill.
 void verifyMixedBatch(MetalBackend &backend, const std::filesystem::path &directory, uint64_t expertBytes) {
   using splash::model::NemoChonk;
   constexpr uint32_t rows = 16;
   NemoChonk model(backend, directory, 256, rows, 0, 2, true, {expertBytes, expertBytes});
+  model.preparePipelines();
+  backend.beginServing();
+  const auto warmPipelines = backend.pipelinesCreatedWhileServing();
   model.reset(true);
   model.reset(false, 1);
   const uint32_t token[] = {1024}, first[] = {0}, second[] = {1};
@@ -1971,7 +2414,7 @@ void verifyMixedBatch(MetalBackend &backend, const std::filesystem::path &direct
     require(!model.weightMemory().released(), "weight memory did not restore");
 
     model.reset(true, 1);
-    model.restoreState(1, static_cast<uint32_t>(prefix.size()), snap, true);
+    model.restoreState(1, prefix, snap, true);
     const NemoChonk::LaneSubmit replay{1, cont, true, second};
     static_cast<void>(model.submitBatch({&replay, 1}, {}, NemoChonk::Phase::Decode).wait());
     model.finishStep(1, true);
@@ -1979,6 +2422,8 @@ void verifyMixedBatch(MetalBackend &backend, const std::filesystem::path &direct
     for (size_t i = 0; i < expected.size(); ++i)
       require(actual[i] == expected[i], "prefix KV was corrupted across idle weight release");
   }
+
+  require(backend.pipelinesCreatedWhileServing() == warmPipelines, "mixed decode compiled a pipeline after warmup");
 
   // Layer-major multi-chunk prefill (prefillChunks=3, capacity=16) must match
   // sequential single-chunk prefill bit-exact on logits, MTP continuation, and
@@ -2633,7 +3078,7 @@ void proxyDraftHeadAndFusedRoutes(MetalBackend &backend) {
   // allow_mask filtering, dynamic context arena, and sampled distribution).
   constexpr uint32_t kVocab = 4096u;
   constexpr uint32_t kBaseRows = 2048u;
-  constexpr uint32_t kCapRows = 2112u; // 66 tiles of 32
+  constexpr uint32_t kCapRows = TEXT_PROXY_BASE_ROWS + 2u * TEXT_PROXY_CTX_ROWS;
   constexpr uint32_t kTiles = kCapRows / TEXT_PROXY_TILE_ROWS;
   splash::ops::HybridText ht(backend, 8, 64);
 
@@ -2696,14 +3141,15 @@ void proxyDraftHeadAndFusedRoutes(MetalBackend &backend) {
     }
   }
 
-  const splash::ops::TextMatrix heads[2] = {
+  const splash::ops::TextMatrix heads[] = {
       {bfHeadBuf, kVocab, WIDE_WIDTH},
       {q8Codes, kVocab, WIDE_WIDTH, q8Scales},
+      {q8Codes, kVocab, WIDE_WIDTH, halfScales(backend, q8Scales), true},
   };
   for (const auto &head : heads) {
     splash::ops::ProxyDraftHead proxy{
-        sharedBuffer(backend, uint64_t{kTiles} * TEXT_PROXY_GPS * TEXT_PROXY_TILE_ROWS * 16u),
-        sharedBuffer(backend, uint64_t{kTiles} * TEXT_PROXY_GPS * TEXT_PROXY_TILE_ROWS * 4u),
+        zeros(backend, uint64_t{kTiles} * TEXT_PROXY_GPS * TEXT_PROXY_TILE_ROWS * 16u),
+        zeros(backend, uint64_t{kTiles} * TEXT_PROXY_GPS * TEXT_PROXY_TILE_ROWS * 4u),
         sharedBuffer(backend, uint64_t{kCapRows} * 4u),
         kCapRows,
         kBaseRows,
@@ -2751,12 +3197,14 @@ void proxyDraftHeadAndFusedRoutes(MetalBackend &backend) {
       require(found && std::abs(sum - 1.0) < 1e-4, "proxy sampled distribution not normalized");
     }
 
-    // Now allow kEnd on row 0 and dynamically pack rare token 3500 into slot 2048.
+    // Draft row 2 belongs to lane 1, independent of its place in this batch.
     auto *pairPtr = static_cast<uint32_t *>(pairs.contents());
-    pairPtr[0] = kBaseRows;
+    pairPtr[0] = TEXT_PROXY_BASE_ROWS + TEXT_PROXY_CTX_ROWS;
     pairPtr[1] = 3500u;
-    proxy.activeRows = kBaseRows + 1u;
+    proxy.activeRows = TEXT_PROXY_BASE_ROWS + 1u;
     rp[0].allow_mask = TEXT_ALLOW_MASKED | TEXT_ALLOW_END;
+    rp[2].proxy = {1u, 1u, 0.0f};
+    rp[3].proxy.min_p = 1.0f;
     {
       CommandGraph g;
       ht.packProxyRows(g, head, proxy, pairs, 1u, false, 0u);
@@ -2766,6 +3214,14 @@ void proxyDraftHeadAndFusedRoutes(MetalBackend &backend) {
       require(ids[0] == 2u, "proxy unmasked row 0 missed kEnd winner");
       require(ids[1] == 1800u, "proxy row 1 regressed after dynamic pack");
       require(ids[2] == 3500u, "proxy row 2 missed dynamically packed rare token");
+      const auto &d = static_cast<const TextProxySampleDist *>(distOut.contents())[3];
+      require(d.count == 1 && d.token == 1700u && d.ids[0] == d.token && d.probs[0] == 1.0f,
+              "proxy min_p failed to retain only the peak");
+      rp[2].proxy.lane_id = 0;
+      CommandGraph other;
+      ht.proposeProxy(other, head, proxy, xBuf, rowParams, idsOut, distOut, 4u);
+      static_cast<void>(backend.submitCommandAsync(other.dispatches()).wait());
+      require(ids[2] == 1600u, "proxy row read the other lane's context ring");
     }
   }
 }
@@ -2775,7 +3231,9 @@ void sizingAndStepScratch(MetalBackend &backend) {
   using splash::ops::Pixtral;
   constexpr splash::model::NemoLayout q8{.q8Trunk = true};
   for (bool int8 : {false, true}) {
-    const uint64_t layerPage = splash::kv::kPageTokens * (int8 ? 646u : 645u);
+    const uint64_t scoreBytes = splash::ops::HybridText::scoreBytes(4096, 1048576, int8);
+    require(scoreBytes == ((int8 ? 64ULL : 256ULL) << 20), "incorrect long-context sparse score budget");
+    const uint64_t layerPage = splash::kv::kPageTokens * (int8 ? 650u : 649u);
     require(NemoChonk::pageBytes({.hasPredictor = false, .int8Activations = int8}) == 8u * layerPage &&
                 NemoChonk::pageBytes({.int8Activations = int8}) == 9u * layerPage,
             "incorrect index scale or predictor page size");
@@ -3219,6 +3677,9 @@ int main(int argc, char **argv) {
       attentionSplitBoundaryParity(backend, int8);
     }
     groupedExperts(backend);
+    q8VerifyHead(backend);
+    ffnPrefill(backend);
+    if (backend.capabilities().gpuClass() >= splash::GpuClass::Apple10) int8ExpertPrefill(backend);
     projectionsAndArgmax(backend);
     multiRequestKernels(backend);
     proxyDraftHeadAndFusedRoutes(backend);
@@ -3226,6 +3687,8 @@ int main(int argc, char **argv) {
     if (argc == 5) {
       verifyExternalDFlash(backend, argv[2], argv[4]);
     } else if (argc >= 3) {
+      if (argc == 3 && backend.capabilities().gpuClass() >= splash::GpuClass::Apple10)
+        verifyInt8Prefill(backend, argv[2]);
       verifyMixedBatch(backend, argv[2], argc == 4 ? splash::model::NemoChonk::minimumExpertMemoryBytes() : 0);
       verifyThinkingBudget(backend, argv[2]);
       verifyStagedImages(backend, argv[2]);

@@ -181,6 +181,53 @@ def _arguments_object(text):
     return isinstance(_json_value(text, depth=1), dict)
 
 
+class _ObjectBoundary:
+    """A bare object's call ends at the next opening outside a JSON string.
+    Even after the last brace, keep any trailing text for whole-call validation."""
+
+    def __init__(self):
+        self.depth = 0
+        self.quoted = self.escaped = False
+        self.quoted_open = None
+
+    def read(self, text, opening, parts):
+        """Append this call's text to parts, returning the rest and whether another call opens."""
+        ready, held = hold_partial(text, opening)
+        start = 0
+        for i, char in enumerate(ready):
+            if self.escaped:
+                self.escaped = False
+                continue
+            if char == opening[0] and ready.startswith(opening, i):
+                parts.append(ready[start:i])
+                if not self.quoted:
+                    return text[i:], True
+                start = i
+                self.quoted_open = len(parts)
+            if self.quoted:
+                self.escaped = char == "\\"
+                self.quoted = char != '"'
+                continue
+            if self.quoted_open is not None and not char.isspace():
+                # A broken call may leave its string open into the next
+                # object's first key. Recover only if that key's opening
+                # quote cannot be the end of the string.
+                if char not in ":,]}":
+                    rest = "".join(parts[self.quoted_open :]) + text[start:]
+                    if rest.partition('"')[0].rstrip().endswith("{"):
+                        del parts[self.quoted_open :]
+                        return rest, True
+                self.quoted_open = None
+            if char in "{[":
+                self.depth += 1
+            elif char in "}]" and self.depth:
+                self.depth -= 1
+            elif char == '"' and self.depth:
+                self.quoted = True
+        parts.append(ready[start:])
+        return held, False
+
+
 def convert_value(text, types):
     """A parameter's text as the JSON it spells, if that is of a declared type or no
     declared type is a string; otherwise the text. `types` must hold at least one."""
@@ -535,13 +582,18 @@ class OutputReader:
             self._emit_argument(text.strip() or "{}", events)
         self._finish_call(events)
 
-    def _finish_call(self, events):
+    def _finish_call(self, events, *, cut=False):
         """Close the open call. One that was held is returned if it names a function and
         its arguments are a JSON object; otherwise it is text."""
         if self.syntax.arguments == "tags":
             self._emit_argument("}", events)
         arguments = "".join(self.argument_fragments)
         readable = _arguments_object(arguments)
+        if self.syntax.arguments == "object":
+            if cut and not readable:
+                return
+            arguments = arguments.strip()
+            self.argument_fragments = [arguments]
         if not readable:
             self.rejections.append("invalid_arguments")
         self.rejected = not (self.call_streams or (readable and self.function_name))
@@ -618,7 +670,8 @@ class OutputReader:
         # The reasoning's close, or a stray one, which is dropped.
         if self.reasoning:
             self._note_reasoning_bound()
-            self.separator = True
+            # Tekken has no template separator: those newlines belong to the answer.
+            self.separator = self.syntax != TEKKEN.call_syntax
         self.reasoning = self.in_call_message = False
         self.pending = rest[len(tag) :]
         return True
@@ -750,42 +803,18 @@ class OutputReader:
         self.pending = self.pending.removeprefix(close)
         if self.syntax.arguments == "object":
             self.state = "object"
-            self.object_depth = 0
-            self.quoted = self.escaped = False
+            self.object_boundary = _ObjectBoundary()
         else:
             self.state = "body_prefix"
         return True
 
     def _read_object(self, events):
-        # A bare object ends at its matching brace, even when a parallel call follows it without a separator.
-        if not self.object_depth:
-            self.pending = self.pending.lstrip()
-            if not self.pending:
-                return False
-            if not self.pending.startswith("{"):
-                self._not_a_call(events)
-                return True
-            if self.streaming:
-                self._start_call(events)
-        for i, char in enumerate(self.pending):
-            if self.escaped:
-                self.escaped = False
-            elif char == "\\" and self.quoted:
-                self.escaped = True
-            elif char == '"':
-                self.quoted = not self.quoted
-            elif not self.quoted and char == "{":
-                self.object_depth += 1
-            elif not self.quoted and char == "}":
-                self.object_depth -= 1
-                if not self.object_depth:
-                    self._emit_argument(self.pending[: i + 1], events)
-                    self.pending = self.pending[i + 1 :]
-                    self._finish_call(events)
-                    return True
-        self._emit_argument(self.pending, events)
-        self.pending = ""
-        return False
+        self.pending, ended = self.object_boundary.read(
+            self.pending, self.syntax.call_open, self.argument_fragments
+        )
+        if ended:
+            self._finish_call(events)
+        return ended
 
     def _read_body_prefix(self, events):
         """Arguments stream if the object is laid out as the template writes it; any other is
@@ -913,6 +942,8 @@ class OutputReader:
         ):
             self._not_a_call(events)
         elif self.state == "object":
+            self.argument_fragments.append(self.pending)
+            self.pending = ""
             self._finish_call(events)
         elif self.state in ("opened", "invoke"):
             self._open_arguments(events)
@@ -944,6 +975,8 @@ class OutputReader:
         elif self.state == "opened" and self.reasoning and cut:
             self._not_a_call(events)
         self._read(events)
+        if cut and self.state == "object" and not self.pending:
+            self._finish_call(events, cut=True)
         while self.in_call and not cut:
             self._end_in_call(events)
             self._read(events)
