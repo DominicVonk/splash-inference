@@ -399,7 +399,8 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
                               .memoryGovernor = governor.snapshot(),
                               .thermalState = queryThermalState(),
                               .loopMaxTickMilliseconds = transport.maxTickMilliseconds(),
-                              .streamedExperts = target->expertStoreStats()});
+                              .streamedExperts = target->expertStoreStats(),
+                              .residentLanes = lanes});
   });
   target->preparePipelines();
   governor.growToTargets(loop.monotonicMilliseconds(), resources.memoryPressure());

@@ -3,6 +3,8 @@
 #include "TestChecks.hpp"
 #include "TestLanes.hpp"
 #include "model/Model.hpp"
+#include "model/NemoChonk.hpp"
+#include "model/RowCosts.hpp"
 #include "model/StepCosts.hpp"
 #include "model/VerifyBudget.hpp"
 #include "ops/Linear.hpp"
@@ -1348,6 +1350,193 @@ void costLinePastEightLanes() {
   require(line.line(64, false).has_value(), "a cycle of 64 lanes was no sample");
 }
 
+void residentRows() {
+  using Costs = splash::model::RowCosts<kLanes>;
+  splash::model::DraftAcceptance<3> acceptance;
+  const double prior = acceptance.conditional(0);
+  require(prior == 0.75, "a new request did not start with two 75% trials");
+  acceptance.observe(3, 1);
+  require(std::fabs(acceptance.conditional(0) - (0.85 * 1.5 + 1) / (0.85 * 2 + 1)) < 1e-12 &&
+              std::fabs(acceptance.conditional(1) - (0.85 * 1.5) / (0.85 * 2 + 1)) < 1e-12 &&
+              acceptance.conditional(2) == prior,
+          "the first observation did not decay the prior at exactly the tested depths");
+  const double second = acceptance.conditional(1);
+  acceptance.observe(3, 0);
+  require(acceptance.conditional(1) == second && acceptance.conditional(2) == prior,
+          "a first-token rejection trained later depths");
+  for (uint32_t i = 0; i < 100; ++i) acceptance.observe(3, 2);
+  require(acceptance.conditional(0) > 0.999 && acceptance.conditional(1) > 0.999 &&
+              acceptance.conditional(2) < 0.001,
+          "the prior kept pulling measured acceptance toward 75%");
+
+  Costs costs(kLanes);
+  std::array<Costs::Options, kLanes> lanes{};
+  require(costs.choose({}, 64, false).rows == 0, "a terminal batch requested verification");
+  for (uint32_t n = 1; n <= kLanes; ++n) {
+    auto &lane = lanes[n - 1];
+    for (uint32_t j = 0; j < 3; ++j) lane.draft.append(0.9);
+    const auto batch = std::span(lanes).first(n);
+    require(costs.choose(batch, 64, false, 100.0).rows == n, "unpriced rows delayed a waiting prompt");
+    if (n >= 4) {
+      const auto direct = costs.choose(batch, 64, false);
+      require(direct.rows == n && direct.maxDepth == 0 && direct.milliseconds == 0.0,
+              "an unmeasured wide width did not start with its anchors alone");
+      costs.observe(n, false, direct, n, 20.0);
+    } else {
+      costs.observe(n, false, {.rows = n}, n, 20.0);
+    }
+    require(costs.choose(batch, 64, false).rows > n, "a measured width could not draft");
+    for (uint32_t depth = 1; depth <= 3; ++depth)
+      for (uint32_t rows = n + depth; rows <= n * (1 + depth); ++rows)
+        costs.observe(n, false, {.rows = rows, .maxDepth = depth}, n, rows == 4 * n ? 25.0 : 40.0);
+    const auto choice = costs.choose(batch, 64, false, 26.0);
+    require(choice.rows == 4 * n && choice.maxDepth == 3 && choice.milliseconds == 25.0,
+            "a cheaper later row count was not priced");
+    for (uint32_t i = 0; i < n; ++i)
+      require(choice.picks[i].depth == 3 && !choice.picks[i].lookup, "a wide lane could not draft three rows");
+    require(costs.choose(batch, 64, false, 19.0).rows == n, "an over-budget step lost its anchors or drafted");
+    require(costs.choose(batch, 64, true, 26.0).rows == n, "constrained steps borrowed another policy's prices");
+  }
+  for (uint32_t n = 1; n <= kLanes; ++n) {
+    for (uint32_t j = 0; j < 7; ++j) lanes[n - 1].lookup.append(0.99);
+    costs.observe(n, false, {.rows = 8 * n}, n, 20.0);
+    const auto copy = costs.choose(std::span(lanes).first(n), 64, false, 20.0);
+    require(copy.maxDepth == 0 && copy.rows == 8 * n, "copy lanes could not fill their verification blocks");
+  }
+
+  // A copy lane can offer a worse predictor too. The planner must take one
+  // whole chain there and still give the non-copying lane its best prefix.
+  lanes = {};
+  for (uint32_t j = 0; j < 7; ++j) lanes[7].lookup.append(0.99);
+  lanes[7].draft.append(1.0);
+  lanes[2].draft.append(0.95);
+  lanes[2].draft.append(0.85);
+  lanes[2].draft.append(0.05);
+  Costs mixed(kLanes);
+  const auto cold = mixed.choose(lanes, 64, false);
+  require(cold.picks[7].lookup && cold.maxDepth == 2, "a cold width blocked lookup or counted its copies as passes");
+  mixed.observe(8, false, cold, 8, 21.0);
+  auto noCopy = lanes;
+  noCopy[7].lookup = {};
+  require(mixed.choose(noCopy, 64, false, 21.0).maxDepth > 0, "a direct probe displaced a priced bounded draft");
+  const auto direct = mixed.choose(noCopy, 64, false);
+  require(direct.rows == 8 && direct.milliseconds == 0.0, "a predictor fit replaced the first direct measurement");
+  mixed.observe(8, false, direct, 8, 20.0);
+  for (uint32_t depth = 0; depth <= 3; ++depth)
+    for (uint32_t rows = 8 + depth; rows <= 15 + depth; ++rows)
+      mixed.observe(8, false, {.rows = rows, .maxDepth = depth}, 8, !depth ? 20.0 : rows == 18 ? 30.0 : 21.0);
+  const auto choice = mixed.choose(lanes, 64, false);
+  require(choice.rows == 17 && choice.maxDepth == 2 && choice.picks[7].lookup && choice.picks[7].depth == 7 &&
+              !choice.picks[2].lookup && choice.picks[2].depth == 2,
+          "the measured mixed cycle did not choose seven copied and two predicted rows");
+  const auto copyOnly = mixed.choose(lanes, 64, false, 20.0);
+  require(copyOnly.maxDepth == 0 && copyOnly.rows == 15 && copyOnly.picks[7].depth == 7,
+          "a copy-only cycle paid the predictor cost");
+  require(mixed.choose(lanes, 12, false).rows == 12, "a mixed cycle exceeded its workspace");
+}
+
+void residentPredictorDepths() {
+  using Costs = splash::model::RowCosts<kLanes>;
+  // With a weak second prediction the generic row slope favors one pass,
+  // but the measured single-lane costs make three passes the best rate.
+  Costs resident(1);
+  std::array<Costs::Options, 1> lane{};
+  for (double p : {0.75, 0.18, 0.80}) lane[0].draft.append(p);
+  auto copy = lane;
+  for (uint32_t j = 0; j < 7; ++j) copy[0].lookup.append(0.99);
+  require(resident.choose(copy, 8, false).picks[0].lookup, "a depth probe displaced a cold copy chain");
+  require(resident.choose(lane, 8, false, 21.0).rows == 1, "a cold depth probe delayed a waiting prompt");
+  constexpr std::array<double, 4> ms{0.0, 18.5, 19.3, 20.2};
+  std::array<bool, 4> measured{};
+  for (uint32_t i = 0; i < 3; ++i) {
+    const auto probe = resident.choose(lane, 8, false);
+    const auto k = probe.picks[0].depth;
+    require(k && k == probe.maxDepth && probe.rows == k + 1 && !measured[k],
+            "single-lane MTP repeated a depth before pricing every prefix");
+    measured[k] = true;
+    resident.observe(1, false, probe, 2, ms[k]);
+  }
+  require(resident.choose(lane, 8, false).maxDepth == 3, "a seeded slope displaced the fastest measured draft");
+  require(resident.choose(lane, 3, false).maxDepth == 2, "a single-lane draft ignored the available rows");
+
+  // A short draft cannot update the acceptance of its untested suffix.
+  // Give it a chance to recover even if the anchors have fewer samples.
+  lane = {};
+  for (double p : {0.7, 0.05, 0.5}) lane[0].draft.append(p);
+  bool retried = false;
+  for (uint32_t i = 0; i < Costs::kExploreCycles; ++i) {
+    const auto pick = resident.choose(lane, 8, false);
+    retried |= pick.maxDepth == 3;
+    resident.observe(1, false, pick, 1, pick.maxDepth ? ms[pick.maxDepth] : 17.0);
+  }
+  require(retried, "a stale rejection kept deeper single-lane drafts out of exploration");
+
+  // Three extra rows can take one pass (1+1+1), two (2+1) or three (3).
+  // The most tokens always come from the deepest, but not the best rate.
+  std::array<Costs::Options, 3> lanes{};
+  for (uint32_t j = 0; j < 3; ++j) lanes[0].draft.append(1.0);
+  lanes[1].draft.append(0.8);
+  lanes[2].draft.append(0.7);
+  for (uint32_t cheap = 1; cheap <= 3; ++cheap) {
+    Costs costs(3);
+    costs.observe(3, false, {.rows = 3}, 3, 20.0);
+    for (uint32_t depth = 1; depth <= 3; ++depth)
+      costs.observe(3, false, {.rows = 6, .maxDepth = depth}, 3, depth == cheap ? 20.0 : 40.0);
+    const auto choice = costs.choose(lanes, 6, false);
+    require(choice.rows == 6 && choice.maxDepth == cheap && choice.milliseconds == 20.0 &&
+                choice.picks[0].depth == cheap && choice.picks[1].depth == (cheap < 3) &&
+                choice.picks[2].depth == (cheap == 1),
+            "equal-row plans with different predictor passes did not keep separate prices and prefixes");
+    const auto fewer = costs.choose(lanes, 5, false, 20.0);
+    require(fewer.rows == (cheap == 3 ? 3u : 5u) && fewer.maxDepth == (cheap == 3 ? 0u : cheap),
+            "an unmeasured row count borrowed a different predictor depth's fit");
+  }
+
+  Costs external(1, true);
+  std::array<Costs::Options, 1> single{};
+  for (uint32_t j = 0; j < 7; ++j) single[0].draft.append(1.0);
+  external.observe(1, false, {.rows = 1}, 1, 20.0);
+  const auto full = external.choose(single, 8, false);
+  require(full.maxDepth == 1 && full.picks[0].depth == 7, "a parallel external draft paid for sequential passes");
+}
+
+void proxyRings() {
+  using splash::model::NemoProxyRing;
+  constexpr uint32_t base = TEXT_PROXY_BASE_ROWS, slots = TEXT_PROXY_CTX_ROWS;
+  NemoProxyRing first, last;
+  std::array<uint32_t, 2 * slots> pairs{};
+  first.append(std::array{1u, base, base, base + 1u});
+  last.append(std::array{base + 3u, base});
+  require(last.pack(7, pairs.data()) == 2 && pairs[0] == base + 7 * slots && pairs[1] == base + 3u &&
+              pairs[2] == base + 7 * slots + 1 && pairs[3] == base,
+          "a reordered lane packed the wrong physical context");
+  require(first.pack(0, pairs.data()) == 2 && pairs[0] == base && pairs[1] == base &&
+              first.pack(0, pairs.data()) == 0,
+          "a shared, duplicate or already packed token entered the ring");
+  for (uint32_t i = 2; i < slots + 5; ++i) first.append(std::array{base + i});
+  require(first.size() == slots && first.pack(0, pairs.data()) == slots, "a wrapped ring packed a slot twice");
+  for (uint32_t i = 0; i < slots; ++i)
+    require(pairs[2 * i] == base + (i + 5) % slots && pairs[2 * i + 1] == base + i + 5,
+            "a wrapped ring packed a stale token");
+  first.append(std::array{base});
+  require(first.pack(0, pairs.data()) == 1 && pairs[0] == base + 5, "an evicted token could not return");
+  last.append(std::array{base + 4u});
+  last = {};
+  last.append(std::array{base});
+  require(last.size() == 1 && last.pack(7, pairs.data()) == 1 && pairs[0] == base + 7 * slots && pairs[1] == base,
+          "lane reuse kept a previous request's context");
+
+  // Restoring a cached prompt in one span must fill the same ring as
+  // prefill in chunks. Common tokens take no space in the context ring.
+  std::vector<uint32_t> prompt(slots + 1, 1);
+  prompt.front() = base;
+  prompt.back() = base + 1;
+  NemoProxyRing restored;
+  restored.append(prompt);
+  require(restored.pack(0, pairs.data()) == 2 && pairs[1] == base && pairs[3] == base + 1,
+          "a cached prefix lost a rare token behind a run of shared tokens");
+}
+
 } // namespace
 
 int main() {
@@ -1374,6 +1563,9 @@ int main() {
     pricesBetweenMeasuredWidths();
     stepResiduals();
     costLinePastEightLanes();
+    residentRows();
+    residentPredictorDepths();
+    proxyRings();
   } catch (const std::exception &error) {
     std::cerr << "verify_budget_test: FAIL: " << error.what() << '\n';
     return 1;
