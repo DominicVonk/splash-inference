@@ -55,6 +55,7 @@ UNUSABLE = {
     },
     "Qwen3.8-27B": {
         "--expert-memory",
+        "--expert-file-cache",
         "--ple-memory",
         "--ple-file-cache",
         "--sparse-kv-memory",
@@ -112,6 +113,7 @@ UNUSABLE = {
     # budget caps from its header; it has no recurrent state.
     "Muse-Glimmer-1.5-30B": {
         "--expert-memory",
+        "--expert-file-cache",
         "--state-format",
         "--cached-states",
         "--ple-memory",
@@ -181,18 +183,15 @@ class OptionReportTests(unittest.TestCase):
                 for name in UNUSABLE
             },
         )
-        # The --kv-format values each family's models take, which the app's
-        # menu offers: NVFP4 only for the family trained with it.
+        # The app offers each 4-bit KV format only to its own family.
+        formats = {name: ["int8", "bf16"] for name in UNUSABLE}
+        formats["Qwen4-35B-A3B"].append("nvfp4")
+        formats["Muse-Glimmer-1.5-30B"].append("q4_gs32_zpf16")
+        formats["NemoChonk-Nano-95B-A7B"] = ["bf16"]
+        formats["NemoChonk-Flash-422B-A24B"] = ["bf16"]
         self.assertEqual(
             {name: family["kv_formats"] for name, family in report.items()},
-            {
-                name: ["int8", "bf16", "nvfp4"]
-                if name == "Qwen4-35B-A3B"
-                else ["bf16"]
-                if name in {"NemoChonk-Nano-95B-A7B", "NemoChonk-Flash-422B-A24B"}
-                else ["int8", "bf16"]
-                for name in UNUSABLE
-            },
+            formats,
         )
         # The sampling a request gets unless it names its own, which the
         # app's sampling fields show.

@@ -30,6 +30,10 @@ namespace {
 // The block a Blocks read takes (SourceRead).
 constexpr uint64_t kBlockBytes = 4096;
 
+// The most bytes one pread reads: Darwin fails a count above INT_MAX with
+// EINVAL, and one tensor can be larger (a 2.75 GiB BF16 embedding).
+constexpr size_t kPreadBytes = size_t{1} << 30;
+
 // Bytes [offset, offset + size) of the file open at `fd`, of `fileBytes`
 // bytes, as the aligned blocks they lie in, into the reading thread's buffer
 // (grown to blockReadBufferBytes of the span when it is smaller), copied out;
@@ -62,7 +66,8 @@ void readWeightBytes(int fd, uint64_t offset, std::span<uint8_t> bytes) {
       offset > uint64_t(std::numeric_limits<off_t>::max()) - bytes.size())
     throw std::overflow_error("weight read offset overflow");
   while (!bytes.empty()) {
-    const ssize_t count = pread(fd, bytes.data(), bytes.size(), static_cast<off_t>(offset));
+    const ssize_t count =
+        pread(fd, bytes.data(), std::min<size_t>(bytes.size(), kPreadBytes), static_cast<off_t>(offset));
     if (count < 0 && errno == EINTR) continue;
     if (count < 0) throw std::system_error(errno, std::generic_category(), "read weight bytes");
     if (!count) throw std::runtime_error("truncated weight file");
@@ -166,7 +171,9 @@ std::optional<FileCacheSample> sampleFileCache() noexcept {
   if (!sampled || !pageSize) return std::nullopt;
   return FileCacheSample{.normalPressure = level == 1, // DISPATCH_MEMORYPRESSURE_NORMAL
                          .fileBackedBytes = uint64_t{pages.external_page_count} * pageSize,
-                         .floorBytes = uint64_t{floor} * pageSize};
+                         .floorBytes = uint64_t{floor} * pageSize,
+                         .freeBytes = uint64_t{pages.free_count - std::min(pages.free_count, pages.speculative_count)} *
+                                      pageSize};
 }
 
 bool fileCacheRoom(const FileCacheSample &sample) noexcept {
@@ -182,6 +189,25 @@ CachedSpans::CachedSpans(std::vector<Span> spans, TableFileCache mode, Sampler s
                          std::chrono::nanoseconds interval)
     : spans_(std::move(spans)), mode_(mode), sampler_(std::move(sampler)), interval_(interval) {
   for (const Span &span : spans_) bytes_ += span.bytes;
+}
+
+CachedSpans::Sampler expertCacheSampler(uint64_t stagingBytes, CachedSpans::Sampler sample) {
+  // CachedSpans serializes its sampler. Report pressure only on leaving
+  // the cache, so an inactive store never invalidates other readers' pages.
+  return [stagingBytes, sample = std::move(sample), active = false, wait = 0]() mutable
+             -> std::optional<FileCacheSample> {
+    auto host = sample();
+    if (!host || !host->normalPressure ||
+        host->fileBackedBytes + host->freeBytes < host->floorBytes + stagingBytes) {
+      wait = std::chrono::seconds(1) / CachedSpans::kInterval;
+      if (!active) return std::nullopt;
+      active = false;
+      return FileCacheSample{};
+    }
+    if (wait && --wait) return std::nullopt;
+    active = true;
+    return host;
+  };
 }
 
 bool CachedSpans::cached() {

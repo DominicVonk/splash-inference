@@ -1,16 +1,22 @@
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
 #include "metal/Allocation.hpp"
+#include "metal/abi/DeltaProduct.h"
 #include "metal/abi/LatentExperts.h"
 #include "Bfloat16.hpp"
 #include "model/LatentExpertStore.hpp"
 #include "model/NemoChonk.hpp"
 #include "model/ResidentDecoder.hpp"
+#include "model/StepScratch.hpp"
 #include "model/WeightSource.hpp"
+#include "ops/ExecutionPlans.hpp"
 #include "ops/HybridText.hpp"
+#include "ops/Pixtral.hpp"
+#include "ops/RowCopy.hpp"
 #include "ops/SparseSelect.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -19,6 +25,8 @@
 #include <iostream>
 #include <numeric>
 #include <random>
+#include <set>
+#include <thread>
 #include <unistd.h>
 
 namespace {
@@ -1082,13 +1090,18 @@ void multiRequestKernels(MetalBackend &backend) {
   // Verify Q8_0 trunk projections (r1..r8, Relu2, Add, split3, m16, m64, generic)
   // against dequantized BF16 reference.
   {
-    constexpr uint32_t maxRows = 64u, in = 128u, o0 = 64u, o1 = 64u, o2 = 64u, totalOut = o0 + o1 + o2;
+    constexpr uint32_t maxRows = 128u, in = 128u, o0 = 64u, o1 = 64u, o2 = 64u, totalOut = o0 + o1 + o2;
     splash::ops::HybridText ht(backend, maxRows, 64);
     const auto x = sharedBuffer(backend, maxRows * in * 2);
     const auto codes = sharedBuffer(backend, totalOut * in);
     const auto scales = sharedBuffer(backend, totalOut * (in / 32u) * 2);
     const auto deqBf = sharedBuffer(backend, totalOut * in * 2);
-    for (uint32_t i = 0; i < maxRows * in; ++i) bits(x)[i] = roundBfloat16(float(int(rng() % 31) - 15) / 16.0F);
+    for (uint32_t i = 0; i < 64u * in; ++i) bits(x)[i] = roundBfloat16(float(int(rng() % 31) - 15) / 16.0F);
+    // Rows past 64, for the 128-row tiles, come from their own generator so
+    // the cases below them keep the values their tolerances were set on.
+    std::mt19937 tileRng(128);
+    for (uint32_t i = 64u * in; i < maxRows * in; ++i)
+      bits(x)[i] = roundBfloat16(float(int(tileRng() % 31) - 15) / 16.0F);
     auto *cPtr = static_cast<int8_t *>(codes.contents());
     auto *sPtr = bits(scales);
     auto *dPtr = bits(deqBf);
@@ -1112,22 +1125,25 @@ void multiRequestKernels(MetalBackend &backend) {
     const splash::ops::TextMatrix bfPart{backend.view(deqBf, 0, o0 * in * 2), o0, in};
     const auto yRef = sharedBuffer(backend, maxRows * totalOut * 2);
     const auto yQ8 = sharedBuffer(backend, maxRows * totalOut * 2);
+    auto reference = [&](uint32_t row, uint32_t o) {
+      const auto *px = bits(x);
+      float acc = 0.0F;
+      for (uint32_t b = 0; b < in / 32u; ++b) {
+        const float fsc = widenBfloat16(sPtr[o * (in / 32u) + b]);
+        float bdot = 0.0F;
+        for (uint32_t k = 0; k < 32u; ++k)
+          bdot += widenBfloat16(px[row * in + b * 32u + k]) * float(cPtr[o * in + b * 32u + k]);
+        acc += bdot * fsc;
+      }
+      return acc;
+    };
     auto checkExact = [&](const MetalBuffer &got, uint32_t rows, uint32_t outCols, uint32_t mode,
                           const MetalBuffer *addInit, const char *msg) {
       const auto *pg = bits(got);
-      const auto *px = bits(x);
       const auto *pa = addInit ? bits(*addInit) : nullptr;
       for (uint32_t row = 0; row < rows; ++row) {
         for (uint32_t o = 0; o < outCols; ++o) {
-          float acc = 0.0F;
-          for (uint32_t b = 0; b < in / 32u; ++b) {
-            const float fsc = widenBfloat16(sPtr[o * (in / 32u) + b]);
-            float bdot = 0.0F;
-            for (uint32_t k = 0; k < 32u; ++k)
-              bdot += widenBfloat16(px[row * in + b * 32u + k]) * float(cPtr[o * in + b * 32u + k]);
-            acc += bdot * fsc;
-          }
-          float expected = widenBfloat16(roundBfloat16(acc));
+          float expected = widenBfloat16(roundBfloat16(reference(row, o)));
           if (mode == 1u) {
             const float v = 16.0F * std::tanh(std::max(0.0F, expected) / 16.0F);
             expected = widenBfloat16(roundBfloat16(v * v));
@@ -1144,12 +1160,44 @@ void multiRequestKernels(MetalBackend &backend) {
         }
       }
     };
-    // Test r1, r4, r5, r8, m16 (13 rows), m64 (37 rows)
+    // Test r1, r4, r5, r8, m16 (13 and 37 rows)
     for (uint32_t r : {1u, 4u, 5u, 8u, 13u, 37u}) {
       CommandGraph g;
       ht.project(g, q8All, x, yQ8, r);
       static_cast<void>(backend.submitCommandAsync(g.dispatches()).wait());
       checkExact(yQ8, r, totalOut, 0u, nullptr, "Q8 projection diverged from FP32 reference");
+    }
+    // The m16 (13 rows) and m64 (128 rows) tiles, with BF16 and with FP32
+    // outputs (a verify's logits past 8 rows). They stage each weight as BF16
+    // and sum in FP32, so the reference does too: from the unrounded weights a
+    // sum that cancels (|terms| 221 against 1.2 at row 59) moves past any
+    // tolerance tight enough to catch a wrong tile.
+    {
+      const auto yF32 = sharedBuffer(backend, maxRows * totalOut * 4);
+      for (uint32_t r : {13u, 128u}) {
+        CommandGraph g;
+        ht.project(g, q8All, x, yQ8, r);
+        ht.project(g, q8All, x, yF32, r, true);
+        static_cast<void>(backend.submitCommandAsync(g.dispatches()).wait());
+        const auto *f32 = static_cast<const float *>(yF32.contents());
+        for (uint32_t row = 0; row < r; ++row) {
+          for (uint32_t o = 0; o < totalOut; ++o) {
+            float staged = 0.0F, magnitude = 0.0F;
+            for (uint32_t k = 0; k < in; ++k) {
+              const float term = widenBfloat16(bits(x)[row * in + k]) * widenBfloat16(dPtr[o * in + k]);
+              staged += term;
+              magnitude += std::abs(term);
+            }
+            const float bf = widenBfloat16(bits(yQ8)[row * totalOut + o]), fp = f32[row * totalOut + o];
+            if (std::abs(bf - staged) > 0x1p-8F * std::abs(staged) + 1e-4F * magnitude ||
+                std::abs(fp - staged) > 1e-4F * magnitude) {
+              std::cerr << "r=" << r << " (" << row << "," << o << ") staged=" << staged << " bf16=" << bf
+                        << " f32=" << fp << "\n";
+              require(false, "Q8 tile diverged from its BF16-staged reference");
+            }
+          }
+        }
+      }
     }
     // Test Q8 Relu2, Add, split3 on r3 and r7
     const auto aInit = sharedBuffer(backend, 8 * o0 * 2);
@@ -1674,10 +1722,14 @@ void streamedExperts(MetalBackend &backend) {
   for (uint32_t e = 0; e < LATENT_EXPERTS; ++e) biasRestricted[e] = e < 16u ? (0.05F * float(e)) : -1e4F;
   const auto biasAll = sharedBuffer(backend, LATENT_EXPERTS * 4u);
   std::fill_n(static_cast<float *>(biasAll.contents()), LATENT_EXPERTS, 0.0F);
+  const auto biasExtra = sharedBuffer(backend, LATENT_EXPERTS * 4u);
+  auto *biasExtraPtr = static_cast<float *>(biasExtra.contents());
+  for (uint32_t e = 0; e < LATENT_EXPERTS; ++e) biasExtraPtr[e] = e < 17u ? (0.05F * float(e)) : -1e4F;
 
   std::vector<uint16_t> refL0R1(1u * WIDE_WIDTH);
   std::vector<uint16_t> refL0R4(4u * WIDE_WIDTH);
   std::vector<uint16_t> refL0R131(131u * WIDE_WIDTH);
+  std::vector<uint16_t> refL0R131Extra(131u * WIDE_WIDTH);
   std::vector<uint16_t> refL1R4(4u * WIDE_WIDTH);
   std::vector<uint16_t> refL1R131All(131u * WIDE_WIDTH);
   std::vector<uint16_t> refL1R256(256u * WIDE_WIDTH);
@@ -1716,6 +1768,7 @@ void streamedExperts(MetalBackend &backend) {
     runResident(1, wBase.bias, refL0R1);
     runResident(4, wBase.bias, refL0R4);
     runResident(131, wBase.bias, refL0R131);
+    runResident(131, biasExtra, refL0R131Extra);
     populateLayer(1);
     runResident(4, wBase.bias, refL1R4);
     runResident(131, biasAll, refL1R131All);
@@ -1733,7 +1786,15 @@ void streamedExperts(MetalBackend &backend) {
   opts.prefillAheadMinDistinct = 1u;
   opts.checkSources = [owner] { owner->file->checkUnchanged(); };
   opts.readers = std::make_shared<splash::model::SsdReaders>(8);
+  {
+    auto cachedOpts = opts;
+    cachedOpts.memoryBytes = floorBytes;
+    cachedOpts.fileCache = true;
+    splash::model::LatentExpertStore cachedStore(backend, layerSources, owner, std::move(cachedOpts));
+    require(cachedStore.fileCacheEnabled(), "opt-in fileCache should enable decode file caching");
+  }
   splash::model::LatentExpertStore store(backend, std::move(layerSources), owner, std::move(opts));
+  require(!store.fileCacheEnabled(), "LatentExpertStore fileCache must default to off");
 
   auto runStreamed = [&](uint32_t layer, uint32_t rows, bool isPrefill, const MetalBuffer &biasBuf,
                          const std::vector<uint16_t> &expected, const char *label) {
@@ -1910,20 +1971,67 @@ void streamedExperts(MetalBackend &backend) {
     runGgufStreamed(1, 4, false, wBase.bias, refL1R4, "GGUF streamed layer-1 differs from resident");
   }
 
-  // G. Repeat a restricted layer with its 16 candidates already resident.
-  // Read-ahead must avoid the other 496 even with room for all of them.
+  // G. Layer-major groupContinue: keep layer+1 read-ahead alive across a
+  // continuation chunk even when that chunk triggers a demand miss, and keep
+  // layer-0/layer-1 outputs bit-exact.
   auto regrow = [&] {
     require(bool(store.growTowardCap(splash::metal::admittedWithin)) &&
                 bool(store.growTowardCap(splash::metal::admittedWithin)),
             "regrow after restore failed");
   };
-  regrow();
+  {
+    store.release();
+    require(store.restore(splash::metal::admittedWithin), "store restore for groupContinue failed");
+    regrow();
+    const auto beforeStats = store.stats();
+    splash::ops::LatentWeights w0 = wBase, w0Extra = wBase, w1 = wBase;
+    w0.stream = w0Extra.stream = w1.stream = &store;
+    w0.streamLayer = w0Extra.streamLayer = 0;
+    w1.streamLayer = 1;
+    w0Extra.bias = biasExtra;
+    const auto savedL0C1 = sharedBuffer(backend, 131u * WIDE_WIDTH * 2u);
+    std::memcpy(ht.shortcut.contents(), inShortcut.contents(), uint64_t{256} * WIDE_WIDTH * 2u);
+    std::memcpy(ht.input.contents(), inDense.contents(), uint64_t{256} * WIDE_WIDTH * 2u);
+    CommandGraph g;
+    // Layer 0 chunk 0 starts layer 1 read-ahead.
+    ht.routedPrepare(g, w0, 256);
+    store.addLoad(g, 0, 256, true, ht.routesBuffer(), ht.tileDescsBuffer(),
+                  [&] { ht.dense(g, denseUp, denseDown, 256); }, false, 387u);
+    ht.routedExecute(g, w0, 256);
+    // Layer 0 chunk 1 (groupContinue=true) adds expert 16 (demand miss) while layer 1 read-ahead stays active.
+    ht.routedPrepare(g, w0Extra, 131);
+    store.addLoad(g, 0, 131, true, ht.routesBuffer(), ht.tileDescsBuffer(),
+                  [&] { ht.dense(g, denseUp, denseDown, 131); }, true, 387u);
+    ht.routedExecute(g, w0Extra, 131);
+    splash::ops::RowCopy::add(g, ht.update, {0u, WIDE_WIDTH, 0u}, savedL0C1, {0u, WIDE_WIDTH, 0u}, 131u, WIDE_WIDTH);
+    // Layer 1 chunk 0 consumes the preserved read-ahead; chunk 1 reuses resident slots.
+    ht.routedPrepare(g, w1, 256);
+    store.addLoad(g, 1, 256, true, ht.routesBuffer(), ht.tileDescsBuffer(),
+                  [&] { ht.dense(g, denseUp, denseDown, 256); }, false, 260u);
+    ht.routedExecute(g, w1, 256);
+    ht.routedPrepare(g, w1, 4);
+    store.addLoad(g, 1, 4, true, ht.routesBuffer(), ht.tileDescsBuffer(),
+                  [&] { ht.dense(g, denseUp, denseDown, 4); }, true, 260u);
+    ht.routedExecute(g, w1, 4);
+    static_cast<void>(backend.submitCommandAsync(g.command()).wait());
+    require(!std::memcmp(refL0R131Extra.data(), savedL0C1.contents(), refL0R131Extra.size() * 2u),
+            "groupContinue layer-0 continuation chunk output differs from resident");
+    require(!std::memcmp(refL1R4.data(), ht.update.contents(), refL1R4.size() * 2u),
+            "groupContinue layer-1 continuation chunk output differs from resident");
+    const auto afterStats = store.stats();
+    require(afterStats.uses[0].readAhead > beforeStats.uses[0].readAhead &&
+                afterStats.uses[0].prefetched > beforeStats.uses[0].prefetched,
+            "layer+1 read-ahead did not survive groupContinue demand miss");
+  }
+
+  // H. Repeat a restricted layer with its 16 candidates already resident.
+  // Read-ahead must avoid the other 496 even with room for all of them.
   runStreamed(1, 256, true, wBase.bias, refL1R256, "warm layer-1 reload failed");
   const auto ahead = store.stats().uses[0].readAhead;
   runPrefetch();
   require(store.stats().uses[0].readAhead == ahead, "read-ahead fetched unused experts for a repeated layer");
 
-  // H. Layer 0 is warm. Layer 1 is served entirely by read-ahead, so
+  // I. Layer 0 is warm. Layer 1 is served entirely by read-ahead, so
   // there is no demand batch to catch a changed backing file.
   store.release();
   require(store.restore(splash::metal::admittedWithin), "second store restore failed");
@@ -2071,6 +2179,146 @@ void verifyMixedBatch(MetalBackend &backend, const std::filesystem::path &direct
     for (size_t i = 0; i < expected.size(); ++i)
       require(actual[i] == expected[i], "prefix KV was corrupted across idle weight release");
   }
+
+  // Layer-major multi-chunk prefill (prefillChunks=3, capacity=16) must match
+  // sequential single-chunk prefill bit-exact on logits, MTP continuation, and
+  // multi-lane chunk splits.
+  {
+    NemoChonk grouped(backend, directory, 256, rows, 0, 2, true, {expertBytes, expertBytes}, std::nullopt, 3u);
+    grouped.preparePipelines();
+    const uint32_t pages0[] = {0, 1, 2};
+    const uint32_t pages1[] = {3, 4, 5};
+    std::vector<uint32_t> prompt40(40u);
+    for (uint32_t i = 0; i < 40u; ++i) prompt40[i] = 1024u + (i * 17u) % 2000u;
+
+    // 1. Reference: sequential single-chunk prefill (16 + 16 + 8) on lane 0.
+    grouped.reset(true, 0);
+    for (uint32_t off = 0; off < 40u; off += rows) {
+      const uint32_t take = std::min(rows, 40u - off);
+      const NemoChonk::LaneSubmit sub{0, std::span(prompt40).subspan(off, take), off + take == 40u, pages0};
+      static_cast<void>(grouped.submitBatch({&sub, 1}, {}, NemoChonk::Phase::Prefill).wait());
+      grouped.finishStep(0, off + take == 40u);
+    }
+    const std::vector<float> refPrefillLogits(grouped.logits(0).begin(), grouped.logits(0).end());
+    NemoChonk::DraftOptions greedyOpts{};
+    greedyOpts.allowMask = TEXT_ALLOW_ALL;
+    const uint32_t contTok[] = {2048u};
+    const NemoChonk::LaneSubmit refDec{0, contTok, true, pages0, NemoChonk::predictionDepth, greedyOpts};
+    static_cast<void>(grouped.submitBatch({&refDec, 1}, {}, NemoChonk::Phase::Decode).wait());
+    std::array<uint32_t, NemoChonk::predictionDepth> refProps{};
+    for (uint32_t j = 0; j < NemoChonk::predictionDepth; ++j) refProps[j] = grouped.proposal(j, 0);
+    const uint32_t refVerified0 = grouped.verifiedArgmax(0, 0);
+    grouped.commit(0, 0, false);
+
+    // 2. Single-lane 3-chunk layer-major prefill (40 tokens in 1 command) on lane 1.
+    grouped.reset(true, 1);
+    const NemoChonk::LaneSubmit grpSub{1, prompt40, true, pages1};
+    static_cast<void>(grouped.submitBatch({&grpSub, 1}, {}, NemoChonk::Phase::Prefill).wait());
+    grouped.finishStep(1, true);
+    const auto grpLogits = grouped.logits(1);
+    for (size_t i = 0; i < refPrefillLogits.size(); ++i)
+      require(grpLogits[i] == refPrefillLogits[i], "layer-major multi-chunk prefill logits diverged from single-chunk");
+    const NemoChonk::LaneSubmit grpDec{1, contTok, true, pages1, NemoChonk::predictionDepth, greedyOpts};
+    static_cast<void>(grouped.submitBatch({&grpDec, 1}, {}, NemoChonk::Phase::Decode).wait());
+    for (uint32_t j = 0; j < NemoChonk::predictionDepth; ++j)
+      require(grouped.proposal(j, 1) == refProps[j], "layer-major multi-chunk MTP proposal diverged");
+    require(grouped.verifiedArgmax(0, 1) == refVerified0, "layer-major multi-chunk decode verified token diverged");
+    grouped.commit(0, 1, false);
+
+    // 3. Multi-lane layer-major prefill (20 + 20 tokens across 2 lanes, splitting chunk 1).
+    // Compare bit-exact against chunk-matched sequential multi-lane prefill (16, 4+12, 8)
+    // and check argmax/numerical agreement against single-lane prefill (16+4).
+    std::vector<uint32_t> prompt20(prompt40.begin(), prompt40.begin() + 20);
+    grouped.reset(true, 0);
+    for (uint32_t off = 0; off < 20u; off += rows) {
+      const uint32_t take = std::min(rows, 20u - off);
+      const NemoChonk::LaneSubmit sub{0, std::span(prompt20).subspan(off, take), off + take == 20u, pages0};
+      static_cast<void>(grouped.submitBatch({&sub, 1}, {}, NemoChonk::Phase::Prefill).wait());
+      grouped.finishStep(0, off + take == 20u);
+    }
+    const std::vector<float> refSingle20(grouped.logits(0).begin(), grouped.logits(0).end());
+    const size_t refSingleArgmax = static_cast<size_t>(
+        std::distance(refSingle20.begin(), std::ranges::max_element(refSingle20)));
+
+    // Sequential multi-lane reference with identical chunk geometry (16, 4+12, 8).
+    grouped.reset(true, 0);
+    grouped.reset(true, 1);
+    {
+      const NemoChonk::LaneSubmit c0{0, std::span(prompt20).subspan(0, 16), false, pages0};
+      static_cast<void>(grouped.submitBatch({&c0, 1}, {}, NemoChonk::Phase::Prefill).wait());
+      grouped.finishStep(0, false);
+      const std::array<NemoChonk::LaneSubmit, 2> c1{{
+          {0, std::span(prompt20).subspan(16, 4), true, pages0},
+          {1, std::span(prompt20).subspan(0, 12), false, pages1},
+      }};
+      static_cast<void>(grouped.submitBatch(c1, {}, NemoChonk::Phase::Prefill).wait());
+      grouped.finishStep(0, true);
+      grouped.finishStep(1, false);
+      const NemoChonk::LaneSubmit c2{1, std::span(prompt20).subspan(12, 8), true, pages1};
+      static_cast<void>(grouped.submitBatch({&c2, 1}, {}, NemoChonk::Phase::Prefill).wait());
+      grouped.finishStep(1, true);
+    }
+    const std::vector<float> refSeq0(grouped.logits(0).begin(), grouped.logits(0).end());
+    const std::vector<float> refSeq1(grouped.logits(1).begin(), grouped.logits(1).end());
+
+    grouped.reset(true, 0);
+    grouped.reset(true, 1);
+    const std::array<NemoChonk::LaneSubmit, 2> twoLane{{
+        {0, prompt20, true, pages0},
+        {1, prompt20, true, pages1},
+    }};
+    static_cast<void>(grouped.submitBatch(twoLane, {}, NemoChonk::Phase::Prefill).wait());
+    grouped.finishStep(0, true);
+    grouped.finishStep(1, true);
+    for (size_t i = 0; i < refSeq0.size(); ++i) {
+      require(grouped.logits(0)[i] == refSeq0[i] && grouped.logits(1)[i] == refSeq1[i],
+              "multi-lane layer-major prefill diverged from chunk-matched sequential prefill");
+    }
+    for (uint32_t lane : {0u, 1u}) {
+      const auto got = grouped.logits(lane);
+      const size_t gotArgmax = static_cast<size_t>(std::distance(got.begin(), std::ranges::max_element(got)));
+      require(gotArgmax == refSingleArgmax, "multi-lane layer-major prefill argmax diverged from single-lane");
+      float maxDiff = 0.0f;
+      for (size_t i = 0; i < got.size(); ++i) maxDiff = std::max(maxDiff, std::abs(got[i] - refSingle20[i]));
+      require(maxDiff < 0.5f, "multi-lane layer-major prefill logits drifted beyond BF16/m16 rounding tolerance");
+    }
+  }
+
+  // Lane 0 fills chunk 0 and leaves chunk 1 to more one-row lanes than a
+  // delta batch takes (GDP_MAX_BATCH_LANES). Each must match the same lanes
+  // run as one ordinary batch, which takes the same row count's kernels.
+  {
+    constexpr uint32_t kShort = GDP_MAX_BATCH_LANES + 1u;
+    NemoChonk wide(backend, directory, 256, rows, 0, kShort + 1u, true, {expertBytes, expertBytes}, std::nullopt, 3u);
+    wide.preparePipelines();
+    std::vector<uint32_t> fill(rows), pages(kShort + 1u), shortTokens(kShort);
+    for (uint32_t i = 0; i < rows; ++i) fill[i] = 1024u + (i * 31u) % 2000u;
+    std::iota(pages.begin(), pages.end(), 0u);
+    for (uint32_t k = 0; k < kShort; ++k) shortTokens[k] = 1500u + k * 97u;
+    std::vector<NemoChonk::LaneSubmit> batch{{0, fill, true, std::span(pages).subspan(0, 1)}};
+    for (uint32_t k = 0; k < kShort; ++k)
+      batch.push_back({k + 1u, std::span(shortTokens).subspan(k, 1), true, std::span(pages).subspan(k + 1u, 1)});
+
+    for (uint32_t lane = 1; lane <= kShort; ++lane) wide.reset(true, lane);
+    static_cast<void>(wide.submitBatch(std::span(batch).subspan(1), {}, NemoChonk::Phase::Prefill).wait());
+    std::vector<std::vector<float>> batched;
+    for (uint32_t k = 0; k < kShort; ++k) {
+      wide.finishStep(k + 1u, true);
+      batched.emplace_back(wide.logits(k + 1u).begin(), wide.logits(k + 1u).end());
+    }
+    for (uint32_t lane = 0; lane <= kShort; ++lane) wide.reset(true, lane);
+    static_cast<void>(wide.submitBatch(batch, {}, NemoChonk::Phase::Prefill).wait());
+    for (uint32_t lane = 0; lane <= kShort; ++lane) wide.finishStep(lane, true);
+    for (uint32_t k = 0; k < kShort; ++k) {
+      const auto got = wide.logits(k + 1u);
+      require(std::ranges::max_element(got) - got.begin() ==
+                  std::ranges::max_element(batched[k]) - batched[k].begin(),
+              "a short lane past the first delta batch diverged from the same lanes batched");
+      float maxDiff = 0.0f;
+      for (size_t i = 0; i < got.size(); ++i) maxDiff = std::max(maxDiff, std::abs(got[i] - batched[k][i]));
+      require(maxDiff < 0.5f, "a short lane past the first delta batch drifted beyond BF16 rounding tolerance");
+    }
+  }
 }
 
 // Lane 0 needs a two-token close while lane 1 can still draft.
@@ -2129,6 +2377,68 @@ void verifyThinkingBudget(MetalBackend &backend, const std::filesystem::path &di
   const auto end = std::ranges::find(output, close);
   require(end != output.end() && end - output.begin() <= budgets[1].tokens, "queued token exceeded thinking budget");
   for (const auto &item : items) decoder.end(item.requestId);
+
+  // Mid-command stateCaptures must advance asynchronously via ticket->advance()
+  // and produce a restorable prefix state matching direct prefill.
+  {
+    std::vector<uint32_t> prompt40(40u);
+    for (uint32_t i = 0; i < 40u; ++i) prompt40[i] = 1024u + (i * 13u) % 2000u;
+    const uint32_t p0[] = {0, 1};
+    const uint32_t p1[] = {2, 3};
+    const uint32_t scoreToks[] = {1024u, 2048u};
+    splash::ModelRequest req{};
+    req.id = 99;
+    req.prompt = prompt40;
+    req.maxNewTokens = 0;
+    req.scoreTokens = scoreToks;
+    require(decoder.begin(req).granted(), "async capture lane not admitted");
+    splash::metal::AllocationFailure refusal = splash::metal::AllocationFailure::None;
+    auto resv = decoder.reserveState(99, 32u, refusal);
+    require(resv != nullptr, "async capture reserveState failed");
+    splash::ModelBatchItem item{};
+    item.requestId = 99;
+    item.pageTable = p0;
+    item.inputTokens = prompt40;
+    item.tokenCount = 40u;
+    item.stateCaptures.push_back({32u, resv});
+    splash::BatchPlan capPlan{};
+    capPlan.kind = splash::WorkKind::Prefill;
+    std::atomic<uint32_t> wakes{0};
+    auto ticket = decoder.submit(capPlan, {&item, 1}, [&] { wakes.fetch_add(1, std::memory_order_relaxed); });
+    while (!ticket->ready()) {
+      ticket->advance();
+      std::this_thread::yield();
+    }
+    const auto capRes = ticket->wait();
+    require(capRes.size() == 1 && capRes[0].capturedStates.size() == 1 && capRes[0].scoreLogits.size() == 2 &&
+                wakes.load(std::memory_order_relaxed) >= 2u,
+            "async mid-command state capture did not run both stages cleanly");
+    const auto fullScores = capRes[0].scoreLogits;
+    const auto savedState = capRes[0].capturedStates[0];
+    decoder.end(99);
+
+    splash::ModelRequest req2{};
+    req2.id = 100;
+    req2.prompt = prompt40;
+    req2.maxNewTokens = 0;
+    req2.scoreTokens = scoreToks;
+    req2.restoredTokens = 32u;
+    require(decoder.begin(req2).granted(), "async capture restore lane not admitted");
+    static_cast<void>(decoder.allocateExtent(0, splash::kv::PageForm::Full));
+    decoder.copyPages(std::array<splash::kv::PageCopy, 1>{{{p0[0], p1[0]}}});
+    static_cast<void>(decoder.beginRestore(100, 32u, savedState, false, {}));
+    splash::ModelBatchItem tail{};
+    tail.requestId = 100;
+    tail.logicalPosition = 32u;
+    tail.pageTable = p1;
+    tail.inputTokens = std::span(prompt40).subspan(32u);
+    tail.tokenCount = 8u;
+    const auto tailRes = decoder.submit(capPlan, {&tail, 1}, {})->wait();
+    require(tailRes.size() == 1 && tailRes[0].scoreLogits == fullScores,
+            "restored mid-command state capture logits diverged from full prefill");
+    decoder.end(100);
+    decoder.releaseExtent(0);
+  }
 }
 
 // Verify external DFlash2 draft model wired into ResidentDecoder:
@@ -2298,6 +2608,54 @@ void verifyExternalDFlash(MetalBackend &backend, const std::filesystem::path &na
     dec.end(21);
     std::cout << "external DFlash2 parity + sampled + 2-lane passed (drafted=" << totalDrafted << ", sampledDrafted="
               << sampledDrafted << ", twoLaneDrafted=" << drafted2 << ")\n";
+  }
+
+  // 3. Layer-major 3-chunk prefill with external DFlash2 must match sequential
+  // single-chunk prefill bit-exact on target logits, DFlash2 proposals, and decode.
+  {
+    constexpr uint32_t kRows = 16;
+    const uint32_t pages0[] = {0, 1, 2, 3};
+    const uint32_t pages1[] = {4, 5, 6, 7};
+    NemoChonk grouped(backend, nanoDir, 256, kRows, 0, 2, true, {floor, floor}, draftDir, 3u);
+    grouped.preparePipelines();
+    std::vector<uint32_t> prompt40(40u);
+    for (uint32_t i = 0; i < 40u; ++i) prompt40[i] = prompt[i % prompt.size()];
+    NemoChonk::DraftOptions greedyOpts{};
+    greedyOpts.allowMask = TEXT_ALLOW_ALL;
+    const uint32_t anchor[] = {2048u};
+
+    grouped.reset(false, 0);
+    for (uint32_t off = 0; off < 40u; off += kRows) {
+      const uint32_t take = std::min(kRows, 40u - off);
+      const NemoChonk::LaneSubmit sub{0, std::span(prompt40).subspan(off, take), off + take == 40u, pages0};
+      static_cast<void>(grouped.submitBatch({&sub, 1}, {}, NemoChonk::Phase::Prefill).wait());
+      grouped.finishStep(0, off + take == 40u);
+    }
+    const std::vector<float> refLogits(grouped.logits(0).begin(), grouped.logits(0).end());
+    const NemoChonk::LaneSubmit refDec{0, anchor, true, pages0, 7u, greedyOpts};
+    static_cast<void>(grouped.submitBatch({&refDec, 1}, {}, NemoChonk::Phase::Decode).wait());
+    const uint32_t refPropCount = grouped.dflashProposalCount(0);
+    require(refPropCount > 0, "dflash sequential reference produced no proposals");
+    std::vector<uint32_t> refProps(refPropCount);
+    for (uint32_t j = 0; j < refPropCount; ++j) refProps[j] = grouped.proposal(j, 0);
+    const uint32_t refVer0 = grouped.verifiedArgmax(0, 0);
+    grouped.commit(0, 0, false);
+
+    grouped.reset(false, 1);
+    const NemoChonk::LaneSubmit grpSub{1, prompt40, true, pages1};
+    static_cast<void>(grouped.submitBatch({&grpSub, 1}, {}, NemoChonk::Phase::Prefill).wait());
+    grouped.finishStep(1, true);
+    const auto grpLogits = grouped.logits(1);
+    for (size_t i = 0; i < refLogits.size(); ++i)
+      require(grpLogits[i] == refLogits[i], "dflash layer-major prefill logits diverged from sequential");
+    const NemoChonk::LaneSubmit grpDec{1, anchor, true, pages1, 7u, greedyOpts};
+    static_cast<void>(grouped.submitBatch({&grpDec, 1}, {}, NemoChonk::Phase::Decode).wait());
+    require(grouped.dflashProposalCount(1) == refPropCount, "dflash layer-major proposal count diverged");
+    for (uint32_t j = 0; j < refPropCount; ++j)
+      require(grouped.proposal(j, 1) == refProps[j], "dflash layer-major proposal token diverged");
+    require(grouped.verifiedArgmax(0, 1) == refVer0, "dflash layer-major decode verified token diverged");
+    grouped.commit(0, 1, false);
+    std::cout << "external DFlash2 layer-major 3-chunk parity passed (proposals=" << refPropCount << ")\n";
   }
 }
 
@@ -2517,6 +2875,163 @@ void proxyDraftHeadAndFusedRoutes(MetalBackend &backend) {
   }
 }
 
+void sizingAndStepScratch(MetalBackend &backend) {
+  using splash::model::NemoChonk;
+  using splash::ops::Pixtral;
+  // A directory without params.json sizes as Nano.
+  const auto nano = std::filesystem::temp_directory_path() / "nemochonk-sizing-without-params";
+  // Vision sizing must account for both Pixtral weights (~3.2 GiB) and patch arena.
+  const uint64_t noVision = NemoChonk::nonExpertBytes(nano, 400000u, 2u, true, false, 0u);
+  const uint64_t smallVision = NemoChonk::nonExpertBytes(nano, 400000u, 2u, true, false, 4096u);
+  const uint64_t fullVision = NemoChonk::nonExpertBytes(nano, 400000u, 2u, true, false, 12100u);
+  require(smallVision - noVision == (3200ULL << 20) + Pixtral::plannedArenaBytes(4096u),
+          "nonExpertBytes small-vision delta mismatch");
+  require(fullVision - noVision == (3200ULL << 20) + Pixtral::plannedArenaBytes(12100u),
+          "nonExpertBytes full-vision delta mismatch");
+  require(fullVision > smallVision && fullVision - noVision > (3700ULL << 20),
+          "nonExpertBytes vision budget undercounts Pixtral weights or arena");
+  // Resident requiredBytes must use the same nonExpertBytes formula (including long-context scratch).
+  require(NemoChonk::requiredBytes(nano, 1048576u, 1u, false, 0u, false, 12100u) ==
+              NemoChonk::nonExpertBytes(nano, 1048576u, 1u, false, false, 12100u) +
+                  NemoChonk::totalExpertMemoryBytes(nano),
+          "resident requiredBytes diverged from nonExpertBytes + totalExpertMemoryBytes");
+  // Streamed prefill groups reserve (groupChunks - 1) extra FP32 wide-stream chunks.
+  constexpr uint64_t kStreamChunkBytes = 4096ULL * 3ULL * WIDE_WIDTH * 4ULL;
+  require(NemoChonk::nonExpertBytes(nano, 4096u, 1u, true, false, 0u, true) ==
+              NemoChonk::nonExpertBytes(nano, 4096u, 1u, true, false, 0u, false),
+          "4K context should reserve no extra streamed prefill chunk");
+  require(NemoChonk::nonExpertBytes(nano, 8192u, 1u, true, false, 0u, true) -
+                  NemoChonk::nonExpertBytes(nano, 8192u, 1u, true, false, 0u, false) ==
+              kStreamChunkBytes,
+          "8K streamed context extra prefill chunk bytes mismatch");
+  require(NemoChonk::nonExpertBytes(nano, 131072u, 1u, true, false, 0u, true) -
+                  NemoChonk::nonExpertBytes(nano, 131072u, 1u, true, false, 0u, false) ==
+              3ULL * kStreamChunkBytes,
+          "128K streamed context extra prefill chunk bytes mismatch");
+  require(NemoChonk::requiredBytes(nano, 131072u, 1u, true, NemoChonk::minimumExpertMemoryBytes(nano), false, 0u) ==
+              NemoChonk::nonExpertBytes(nano, 131072u, 1u, true, false, 0u, true) +
+                  NemoChonk::minimumExpertMemoryBytes(nano),
+          "streamed requiredBytes diverged from nonExpertBytes(..., streamedExperts=true)");
+  // A decode step packs every lane, each with its verification rows, however short the context.
+  for (const bool streamed : {false, true})
+    require(splash::model::ResidentDecoder::workspaceRows(32u, NemoChonk::maximumLanes, streamed) >=
+                NemoChonk::maximumLanes * (1u + NemoChonk::maxExternalProposals),
+            "a short context's workspace cannot hold a full decode step");
+  // The file cache's headroom holds the experts one decode round can route:
+  // one lane's 8 rows at 10 routes each, and every expert at 64 lanes.
+  constexpr uint64_t kSlot = LATENT_EXPERT_SLOT_STRIDE;
+  require(splash::model::decodeFileCacheHeadroomBytes(kSlot, NemoChonk::maxDecodeRowsPerLane) == 80u * kSlot &&
+              splash::model::decodeFileCacheHeadroomBytes(
+                  kSlot, NemoChonk::maximumLanes * NemoChonk::maxDecodeRowsPerLane) == 512u * kSlot,
+          "the expert file-cache headroom does not follow the decode round's rows");
+
+  // HybridText scratch buffers must release cleanly via StepScratch and restore constants intact.
+  const uint64_t before = backend.memoryStats().allocatedBytes;
+  splash::ops::HybridText ht(backend, 64u, 4096u);
+  const uint64_t withHt = backend.memoryStats().allocatedBytes;
+  require(withHt > before, "HybridText allocated no scratch buffers");
+  std::vector<MetalBuffer> scratch(ht.scratchBuffers().begin(), ht.scratchBuffers().end());
+  uint64_t sumScratch = 0;
+  for (const MetalBuffer &b : scratch) sumScratch += b.allocatedBytes();
+  require(sumScratch == withHt - before, "HybridText::scratchBuffers missed an allocation");
+  splash::model::StepScratch releasable(backend, std::move(scratch), [&] { ht.initializeConstants(); });
+  releasable.release();
+  require(releasable.released(), "StepScratch did not report released");
+  require(backend.memoryStats().allocatedBytes == before, "StepScratch release did not free all HybridText scratch");
+  require(releasable.restore(splash::metal::admittedWithin), "StepScratch restore returned false");
+  require(!releasable.released() && backend.memoryStats().allocatedBytes == withHt,
+          "StepScratch restore did not recover HybridText allocation size");
+  const auto *pages = static_cast<const uint32_t *>(ht.pages.contents());
+  for (uint32_t i = 0; i < 4096u / SPLASH_TARGET_KV_BLOCK_TOKENS; ++i)
+    require(pages[i] == i, "HybridText pages identity table not restored");
+  // Confirm a real projection executes cleanly after StepScratch restore.
+  const auto wBuf = sharedBuffer(backend, uint64_t{64u} * 64u * 2u);
+  std::fill_n(bits(wBuf), 64u * 64u, roundBfloat16(0.0f));
+  for (uint32_t i = 0; i < 64u; ++i) bits(wBuf)[i * 64u + i] = roundBfloat16(1.0f);
+  std::fill_n(bits(ht.input), 64u * 64u, roundBfloat16(0.0f));
+  for (uint32_t i = 0; i < 64u; ++i) bits(ht.input)[i] = roundBfloat16(float(i + 1));
+  CommandGraph g;
+  ht.project(g, splash::ops::TextMatrix{wBuf, 64u, 64u}, ht.input, ht.update, 1u);
+  static_cast<void>(backend.submitCommandAsync(g.dispatches()).wait());
+  for (uint32_t i = 0; i < 64u; ++i)
+    require(bits(ht.update)[i] == roundBfloat16(float(i + 1)), "HybridText projection failed after StepScratch restore");
+
+  // Outlier activations past ~700 must stay finite (256.0f) under clamped_square
+  // rather than returning NaN from fast-math tanh overflow.
+  constexpr float outliers[8] = {-1000.0f, 0.0f, 8.0f, 700.0f, 750.0f, 1000.0f, 10000.0f, 65000.0f};
+  std::fill_n(bits(ht.input), 64u * 64u, roundBfloat16(0.0f));
+  for (uint32_t i = 0; i < 64u; ++i) bits(ht.input)[i] = roundBfloat16(outliers[i % 8u]);
+  CommandGraph gRelu;
+  ht.project(gRelu, splash::ops::TextMatrix{wBuf, 64u, 64u}, ht.input, ht.update, 1u, false,
+             splash::ops::TextEpilogue::Relu2);
+  static_cast<void>(backend.submitCommandAsync(gRelu.dispatches()).wait());
+  for (uint32_t i = 0; i < 64u; ++i) {
+    const float got = widenBfloat16(bits(ht.update)[i]);
+    const float x = widenBfloat16(roundBfloat16(outliers[i % 8u]));
+    const float v = 16.0f * std::tanh(std::max(0.0f, x) / 16.0f);
+    const float expected = widenBfloat16(roundBfloat16(v * v));
+    require(std::isfinite(got) && std::abs(got - expected) <= 1.0f,
+            "clamped_square returned non-finite or wrong value on large activation outlier");
+  }
+
+  // DFlash2 context prefill warmup must cover every Linear pipeline selected for
+  // any row count 1..2048 across Apple9 (M4), Apple10 (M5), and Apple11 (M6),
+  // including register-tile l4 (e.g. 29 uncached tail tokens -> gguf_decode_sg_af4g64_l4).
+  {
+    const auto dummy = sharedBuffer(backend, 96ULL << 20);
+    const splash::ops::LinearScratch scratch{dummy, dummy, dummy, dummy};
+    auto af4Projection = [&](uint32_t outSize, uint32_t inSize) {
+      return splash::ops::Projection(
+          outSize, inSize,
+          splash::ops::BlockWeights{
+              {splash::ops::QuantizedSegment::planes(GGUF_FMT_AF4G64, outSize, inSize, dummy, {}, dummy)}});
+    };
+    const std::array<splash::ops::Projection, 3> projections{
+        af4Projection(4096u, 20480u), af4Projection(2048u, 4096u), af4Projection(1024u, 4096u)};
+    auto dispatchKey = [](const ComputeDispatch &d) {
+      std::string key = d.pipelineName;
+      for (const uint32_t c : d.constants) key += " " + std::to_string(c);
+      return key;
+    };
+    for (const auto &[family, cores] : std::array<std::pair<uint32_t, uint32_t>, 5>{
+             {{9u, 10u}, {9u, 40u}, {10u, 16u}, {10u, 32u}, {11u, 12u}}}) {
+      splash::DeviceCapabilities dev;
+      dev.appleGpuFamily = family;
+      dev.gpuCoreCount = cores;
+      dev.memoryBytesPerSecond = splash::DeviceCapabilities::classMemoryBytesPerSecond(dev.gpuClass(), cores);
+      const splash::ops::ExecutionPlans plans(dev, splash::ops::Int8Activations::Off);
+      const uint32_t maxRows = splash::model::ExecutionLimits::draftContextTokens;
+      std::set<std::string> warmed;
+      for (const uint32_t rows : NemoChonk::dflashPrefillWarmupRows(dev, maxRows)) {
+        CommandGraph g;
+        g.prepareAlternates();
+        for (const auto &p : projections) plans.draftLinear().addProjection(g, dummy, p, dummy, rows, scratch);
+        for (const auto &d : g.dispatches()) warmed.insert(dispatchKey(d));
+      }
+      if (family == 9u && cores == 10u)
+        require(warmed.contains("gguf_decode_sg_af4g64_l4 0 0 0 0 0"),
+                "Apple9 M4 DFlash2 warmup missed gguf_decode_sg_af4g64_l4");
+      for (uint32_t rows = 1u; rows <= maxRows; ++rows) {
+        CommandGraph g;
+        for (const auto &p : projections) plans.draftLinear().addProjection(g, dummy, p, dummy, rows, scratch);
+        for (const auto &d : g.dispatches()) {
+          const std::string key = dispatchKey(d);
+          if (!warmed.contains(key))
+            throw std::runtime_error("DFlash2 prefill warmup missed pipeline '" + key + "' at rows=" +
+                                     std::to_string(rows) + " on Apple" + std::to_string(family) + " (" +
+                                     std::to_string(cores) + " cores)");
+        }
+      }
+    }
+    const splash::ops::ExecutionPlans hostPlans(backend.capabilities(), splash::ops::Int8Activations::Off);
+    CommandGraph hostWarm;
+    hostWarm.prepareAlternates();
+    for (const uint32_t rows : NemoChonk::dflashPrefillWarmupRows(backend.capabilities(), 2048u))
+      for (const auto &p : projections) hostPlans.draftLinear().addProjection(hostWarm, dummy, p, dummy, rows, scratch);
+    backend.preparePipelines(hostWarm.dispatches());
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -2542,6 +3057,7 @@ int main(int argc, char **argv) {
     multiRequestKernels(backend);
     attentionSplitBoundaryParity(backend);
     proxyDraftHeadAndFusedRoutes(backend);
+    sizingAndStepScratch(backend);
     if (argc == 5) {
       verifyExternalDFlash(backend, argv[2], argv[4]);
     } else if (argc >= 3) {

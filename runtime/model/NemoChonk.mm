@@ -11,6 +11,7 @@
 #include "model/LatentExpertStore.hpp"
 #include "model/Model.hpp"
 #include "model/SafetensorsCheckpoint.hpp"
+#include "model/StepScratch.hpp"
 #include "model/WeightImages.hpp"
 #include "ops/DraftAttention.hpp"
 #include "ops/DraftSelector.hpp"
@@ -26,6 +27,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <cmath>
 #include <cstring>
 #include <optional>
@@ -47,8 +49,6 @@ struct NemoChonkConfig final {
   std::string_view layers;
   ops::HybridTextConfig text;
   float decayLowerBound;
-  uint64_t residentFloorBytes;
-  uint64_t residentQ8FloorBytes;
   uint64_t nonExpertBytes;
   uint64_t nonExpertQ8Bytes;
   uint64_t perLaneBytes;
@@ -67,8 +67,6 @@ constexpr NemoChonkConfig kNanoConfig{
              .routerBiasInLogits = false,
              .mtpShortcutMoe = true},
     .decayLowerBound = -INFINITY,
-    .residentFloorBytes = 62ULL << 30,
-    .residentQ8FloorBytes = 58ULL << 30,
     .nonExpertBytes = 11520ULL << 20,
     .nonExpertQ8Bytes = 6272ULL << 20,
     .perLaneBytes = 224ULL << 20,
@@ -87,8 +85,6 @@ constexpr NemoChonkConfig kFlashConfig{
              .routerBiasInLogits = true,
              .mtpShortcutMoe = false},
     .decayLowerBound = -20.0f,
-    .residentFloorBytes = 252ULL << 30,
-    .residentQ8FloorBytes = 237ULL << 30,
     .nonExpertBytes = (46ULL << 30) - (704ULL << 20),
     .nonExpertQ8Bytes = (31ULL << 30) - (704ULL << 20),
     .perLaneBytes = 448ULL << 20,
@@ -1433,22 +1429,30 @@ private:
   }
 };
 
-// Coordinates idle release/restore across trunk WeightImages and streamed experts.
+// Coordinates idle release/restore across trunk WeightImages, step scratch,
+// and streamed experts (same order as engine::ReleasableMemory: images ->
+// step scratch -> streamed expert floor).
 class NemoWeightMemory final : public WeightMemory {
 public:
-  NemoWeightMemory(WeightImages &storage, std::shared_ptr<LatentExpertStore> store) noexcept
-      : storage_(storage), store_(std::move(store)) {}
+  NemoWeightMemory(WeightImages &storage, WeightMemory *scratch, std::shared_ptr<LatentExpertStore> store) noexcept
+      : storage_(storage), scratch_(scratch), store_(std::move(store)) {}
 
   [[nodiscard]] bool released() const noexcept override {
-    return storage_.released() || (store_ && store_->released());
+    return storage_.released() || (scratch_ && scratch_->released()) || (store_ && store_->released());
   }
   void release() override {
     if (store_) store_->release();
+    if (scratch_) scratch_->release();
     storage_.release();
   }
   [[nodiscard]] bool restore(const metal::AllocationAdmission &admit) override {
     if (storage_.released() || storage_.writing()) {
       if (!storage_.restore(admit)) return false;
+      return !released();
+    }
+    if (scratch_ && scratch_->released()) {
+      if (!scratch_->restore(admit)) return false;
+      return !released();
     }
     if (store_ && store_->released()) return store_->restore(admit);
     return true;
@@ -1460,6 +1464,7 @@ public:
 
 private:
   WeightImages &storage_;
+  WeightMemory *scratch_ = nullptr;
   std::shared_ptr<LatentExpertStore> store_;
 };
 
@@ -1736,40 +1741,51 @@ uint64_t NemoChonk::totalExpertMemoryBytes(const std::filesystem::path &director
 }
 
 uint64_t NemoChonk::nonExpertBytes(const std::filesystem::path &directory, uint32_t context, uint32_t lanes,
-                                   bool quantizeTrunk, bool externalDraft, bool vision) {
+                                   bool quantizeTrunk, bool externalDraft, uint32_t imagePatches,
+                                   bool streamedExperts) {
   if (!lanes || lanes > maximumLanes)
     throw std::invalid_argument("invalid NemoChonk lane count");
   const auto config = configForDirectory(directory);
   const uint32_t sparseLayers = static_cast<uint32_t>(std::ranges::count(config.layers, '*'));
-  const uint64_t base = (quantizeTrunk ? config.nonExpertQ8Bytes : config.nonExpertBytes) +
-                        (vision ? (1408ULL << 20) : 0ULL);
+  // Pixtral's weights: 3,170 MiB plus the adapter into the model's width (30 MiB on Nano).
+  const uint64_t adapterBytes =
+      (uint64_t{config.text.dim} * ops::Pixtral::hidden + uint64_t{config.text.dim} * config.text.dim) * 2u;
+  const uint64_t visionBytes =
+      imagePatches ? ((3170ULL << 20) + adapterBytes + ops::Pixtral::plannedArenaBytes(imagePatches)) : 0ULL;
+  const uint64_t base = (quantizeTrunk ? config.nonExpertQ8Bytes : config.nonExpertBytes) + visionBytes;
   const uint64_t scoresBytes = uint64_t{64} * context * 4;
   // HybridText falls back to a standalone scores_ allocation when scores_ cannot
   // fit past the sparse attention views inside expertHidden_ (~150 MiB at 4096 rows).
   const uint64_t longContextScratch = scoresBytes > (150ULL << 20) ? scoresBytes : 0ULL;
   const uint64_t extraLanes = uint64_t{lanes - 1} * config.perLaneBytes;
   const uint64_t draftExtra = externalDraft ? ((1280ULL << 20) + uint64_t{lanes} * (64ULL << 20)) : 0;
-  return base + longContextScratch + extraLanes + draftExtra +
+  const uint32_t chunkRows = std::clamp(context, 32u, 4096u);
+  const uint32_t groupChunks =
+      streamedExperts
+          ? std::max<uint32_t>(1u, std::min<uint32_t>(streamedPrefillGroupChunks, (context + chunkRows - 1u) / chunkRows))
+          : 1u;
+  const uint64_t prefillGroupScratch =
+      uint64_t{groupChunks - 1u} * uint64_t{chunkRows} * 3u * config.text.dim * 4u;
+  const uint32_t capturedRows =
+      (externalDraft && groupChunks > 1u)
+          ? std::max(chunkRows, std::min<uint32_t>(chunkRows * groupChunks, lanes * ExecutionLimits::draftContextTokens))
+          : chunkRows;
+  const uint64_t draftGroupScratch =
+      (externalDraft && capturedRows > chunkRows)
+          ? uint64_t{capturedRows - chunkRows} * uint64_t{draftTapLayers.size()} * config.text.dim * 2u
+          : 0ULL;
+  return base + longContextScratch + extraLanes + draftExtra + prefillGroupScratch + draftGroupScratch +
          uint64_t{poolPageCount(context, lanes)} * pageBytes(sparseLayers);
 }
 
 uint64_t NemoChonk::requiredBytes(const std::filesystem::path &directory, uint32_t context, uint32_t lanes,
-                                  bool quantizeTrunk, uint64_t expertMemoryBytes, bool externalDraft, bool vision) {
-  if (!lanes || lanes > maximumLanes)
-    throw std::invalid_argument("invalid NemoChonk lane count");
-  const auto config = configForDirectory(directory);
-  if (expertMemoryBytes > 0) {
-    const uint64_t allExperts =
-        LatentExpertStore::totalBytes(expertLayersFor(config), config.text.latentWidth, config.text.latentHidden);
-    return nonExpertBytes(directory, context, lanes, quantizeTrunk, externalDraft, vision) +
-           std::min(expertMemoryBytes, allExperts);
-  }
-  const uint32_t sparseLayers = static_cast<uint32_t>(std::ranges::count(config.layers, '*'));
-  const uint64_t base = (quantizeTrunk ? config.residentQ8FloorBytes : config.residentFloorBytes) +
-                        (vision ? (1408ULL << 20) : 0ULL);
-  const uint64_t extraLanes = uint64_t{lanes - 1} * config.perLaneBytes;
-  const uint64_t draftExtra = externalDraft ? ((1280ULL << 20) + uint64_t{lanes} * (64ULL << 20)) : 0;
-  return base + extraLanes + draftExtra + uint64_t{poolPageCount(context, lanes)} * pageBytes(sparseLayers);
+                                  bool quantizeTrunk, uint64_t expertMemoryBytes, bool externalDraft,
+                                  uint32_t imagePatches) {
+  const uint64_t allExperts = totalExpertMemoryBytes(directory);
+  const uint64_t experts = expertMemoryBytes > 0 ? std::min(expertMemoryBytes, allExperts) : allExperts;
+  return nonExpertBytes(directory, context, lanes, quantizeTrunk, externalDraft, imagePatches,
+                        expertMemoryBytes > 0) +
+         experts;
 }
 
 struct NemoChonk::Impl final {
@@ -1783,15 +1799,16 @@ struct NemoChonk::Impl final {
   std::shared_ptr<LatentExpertStore> expertStore;
   std::unique_ptr<LatentExpertStorePool> expertPool;
   std::vector<ElasticPool *> elasticPools;
-  std::unique_ptr<NemoWeightMemory> weightMem;
-  uint32_t context, capacity, rowBytes, numLanes, poolPages;
+  uint32_t context, capacity, rowBytes, prefillChunks, numLanes, poolPages;
   bool hasPredictor = true;
   bool hasExternalDraft = false;
   static constexpr uint32_t tapCols = static_cast<uint32_t>(draftTapLayers.size()) * WIDE_WIDTH;
   static constexpr uint32_t tapRowBytes = tapCols * 2;
   Weights weights;
   ops::HybridText text;
+  std::vector<MetalBuffer> chunkStreams;
   static constexpr uint32_t verifyRows = 1 + maxExternalProposals;
+  static_assert(verifyRows == maxDecodeRowsPerLane, "the verify buffers and the decode workspace bound a lane alike");
 
   struct ImageRow {
     uint32_t offset, count;
@@ -1805,6 +1822,7 @@ struct NemoChonk::Impl final {
     uint32_t predSlot = 0;
     uint32_t lastStartPos = 0;
     bool usedGpuArgmax = false, hasLogits = false, hasFiltered = false;
+    bool prevReadoutOnGpu = false;
     bool pendingDraftCommit = false, needsDraftRebuild = false;
     uint32_t pendingContextStart = 0, pendingContextRows = 0;
     std::vector<ops::DeltaProductState> states;
@@ -1849,14 +1867,23 @@ struct NemoChonk::Impl final {
   MetalBuffer dflashInvFreq, dflashInputTokens, dflashDraftPositions, dflashContextPositions;
   MetalBuffer dflashLengths, dflashPendingBuf, capturedHiddenBuf;
   std::array<uint32_t, 4> interiorTapPackedIndices{};
+  std::unique_ptr<StepScratch> stepScratch;
+  std::unique_ptr<NemoWeightMemory> weightMem;
 
   Impl(MetalBackend &device, const std::filesystem::path &directory, uint32_t window, uint32_t rows,
        uint32_t imagePatches, uint32_t laneCount, bool quantizeTrunk, NemoExpertStreaming expertStreaming,
-       std::optional<std::filesystem::path> draftDirectory)
+       std::optional<std::filesystem::path> draftDirectory, uint32_t groupChunks)
       : backend(device), config(configForDirectory(directory, imagePatches != 0)), storage(device, {}),
-        context(window), capacity(rows), rowBytes(config.text.dim * 2), numLanes(laneCount),
+        context(window), capacity(rows), rowBytes(config.text.dim * 2),
+        prefillChunks(std::max<uint32_t>(1u, groupChunks)), numLanes(laneCount),
         poolPages(poolPageCount(window, laneCount)), hasExternalDraft(draftDirectory.has_value()),
         text(backend, rows, window, config.text) {
+    chunkStreams.reserve(prefillChunks);
+    chunkStreams.push_back(text.streams);
+    for (uint32_t c = 1; c < prefillChunks; ++c) {
+      chunkStreams.push_back(shared(backend, uint64_t{rows} * 3u * config.text.dim * 4u,
+                                    "wide streams chunk " + std::to_string(c)));
+    }
     if (!numLanes || numLanes > maximumLanes)
       throw std::invalid_argument("invalid NemoChonk lane count");
     if (hasExternalDraft) {
@@ -1891,6 +1918,8 @@ struct NemoChonk::Impl final {
         opts.prefillLayers = targetMoELayers;
         opts.latentWidth = config.text.latentWidth;
         opts.latentHidden = config.text.latentHidden;
+        opts.fileCache = expertStreaming.fileCache;
+        opts.decodeRows = numLanes * maxDecodeRowsPerLane;
         opts.checkSources = [src = source] { src->checkUnchanged(); };
         expertStore = std::make_shared<LatentExpertStore>(backend, std::move(streamSources), source, std::move(opts));
         for (auto &l : weights.layers)
@@ -1936,6 +1965,8 @@ struct NemoChonk::Impl final {
         opts.prefillLayers = targetMoELayers;
         opts.latentWidth = config.text.latentWidth;
         opts.latentHidden = config.text.latentHidden;
+        opts.fileCache = expertStreaming.fileCache;
+        opts.decodeRows = numLanes * maxDecodeRowsPerLane;
         opts.checkSources = [owner] {
           owner->target->checkUnchanged();
           if (owner->mtp) owner->mtp->checkUnchanged();
@@ -2143,7 +2174,9 @@ struct NemoChonk::Impl final {
       dflashPrefill.ropeSin = shared(backend, preRopeBytes, "dflash pre sin");
 
       // Extra 128-row padding guarantees tail views always satisfy Linear::storageRows().
-      capturedHiddenBuf = shared(backend, uint64_t{rows + 128u} * tapRowBytes, "dflash captured hidden");
+      const uint32_t capturedRows =
+          std::max(rows, std::min<uint32_t>(rows * prefillChunks, numLanes * ExecutionLimits::draftContextTokens));
+      capturedHiddenBuf = shared(backend, uint64_t{capturedRows + 128u} * tapRowBytes, "dflash captured hidden");
       dflashPendingBuf = shared(backend, uint64_t{pendingStorageRows} * tapRowBytes, "dflash pending hidden");
       dflashInvFreq = shared(backend, uint64_t{SPLASH_DRAFT_ROPE_PAIRS} * 4u, "dflash inv freq");
       auto *invPtr = static_cast<float *>(dflashInvFreq.contents());
@@ -2175,11 +2208,10 @@ struct NemoChonk::Impl final {
       dflashSelector.treeCaps = shared(backend, treeRows * 4u, "dflash sel tree caps");
     }
 
-    weightMem = std::make_unique<NemoWeightMemory>(storage, expertStore);
     const uint32_t paddedRows = ops::DenseLinear::paddedRows(rows);
     prevReadouts = shared(backend, uint64_t{numLanes} * rowBytes, "previous target readouts");
     batchReadout = shared(backend, uint64_t{paddedRows} * rowBytes, "batch target readouts");
-    targetIds = shared(backend, uint64_t{rows} * 4, "batch token IDs");
+    targetIds = shared(backend, uint64_t{rows} * prefillChunks * 4, "batch token IDs");
     anchorIds = shared(backend, uint64_t{numLanes} * 4, "anchor token IDs");
     draftIds = shared(backend, uint64_t{1 + predictionDepth} * numLanes * 4, "draft token IDs");
     // A mixed batch gathers every verification row, up to eight per lane.
@@ -2189,7 +2221,7 @@ struct NemoChonk::Impl final {
     draftRowParams =
         shared(backend, uint64_t{predictionDepth} * numLanes * sizeof(TextDraftRowParams), "draft row params");
     packVerifyMeta = shared(backend, uint64_t{numLanes} * 16, "pack verify meta");
-    packCacheMeta = shared(backend, uint64_t{numLanes} * 16, "pack cache meta");
+    packCacheMeta = shared(backend, uint64_t{prefillChunks} * numLanes * 16, "pack cache meta");
     gatherIndices = shared(backend, uint64_t{maxVerifyTotal} * 4, "gather row indices");
     if (hasPredictor) mtpCacheTokens = shared(backend, uint64_t{rows} * 4, "mtp cache tokens");
     // Predictor cache fill follows the final routed layer.
@@ -2281,6 +2313,74 @@ struct NemoChonk::Impl final {
                          cache("predictor index", positions * SPARSE_INDEX_WIDTH),
                          cache("predictor index scales", positions)});
     }
+
+    // Collect every step-only base buffer (excluding aliases/views and
+    // cross-request KV history) so idle / POST /v1/memory/release frees
+    // workspace scratch alongside WeightImages while keeping cached prefixes.
+    std::vector<MetalBuffer> scratchBuffers;
+    auto addScratch = [&](const MetalBuffer &b) {
+      if (b) scratchBuffers.push_back(b);
+    };
+    for (const MetalBuffer &b : text.scratchBuffers()) addScratch(b);
+    for (uint32_t c = 1; c < chunkStreams.size(); ++c) addScratch(chunkStreams[c]);
+    if (encoder)
+      for (const MetalBuffer &b : encoder->scratchBuffers()) addScratch(b);
+    for (const MetalBuffer &b :
+         {batchReadout, targetIds, anchorIds, draftIds, draftHidden, draftRowParams, packVerifyMeta, packCacheMeta,
+          gatherIndices, mtpCacheTokens, batchGreedyIds, verifyRowMasks, batchLogits, filterRowParams, filterSummaries,
+          filterTgSums, filterCandidates, proxyPackPairs, proxySampleDist})
+      addScratch(b);
+    if (hasExternalDraft) {
+      auto addLinearScratch = [&](const ops::LinearScratch &s) {
+        for (const MetalBuffer &b : {s.input, s.sums, s.partials, s.counters, s.rotated, s.loraDown, s.loraRows})
+          addScratch(b);
+      };
+      addLinearScratch(dflashDecode.linearScratch);
+      for (const MetalBuffer &b :
+           {dflashDecode.hidden[0], dflashDecode.hidden[1], dflashDecode.normalized, dflashDecode.dynamic,
+            dflashDecode.convolved, dflashDecode.proposalQkv, dflashDecode.attention, dflashDecode.projected,
+            dflashDecode.residual, dflashDecode.intermediate, dflashDecode.finalHidden, dflashDecode.selectorHidden,
+            dflashDecode.queryKeys, dflashDecode.queryValues, dflashDecode.ropeCos, dflashDecode.ropeSin,
+            dflashDecode.gateScratch})
+        addScratch(b);
+      addLinearScratch(dflashPrefill.linearScratch);
+      for (const MetalBuffer &b :
+           {dflashPrefill.projected, dflashPrefill.hidden, dflashPrefill.contextKv, dflashPrefill.ropeCos,
+            dflashPrefill.ropeSin, capturedHiddenBuf, dflashPendingBuf, dflashInvFreq, dflashInputTokens,
+            dflashDraftPositions, dflashContextPositions, dflashLengths})
+        addScratch(b);
+      for (const MetalBuffer &b :
+           {dflashSelector.partialIds, dflashSelector.partialValues, dflashSelector.candidates, dflashSelector.unary,
+            dflashSelector.chainTokens, dflashSelector.chainRates, dflashSelector.treeTokens, dflashSelector.trees,
+            dflashSelector.treeScores, dflashSelector.treeSizes, dflashSelector.treeDraws, dflashSelector.treeNext,
+            dflashSelector.treeCaps})
+        addScratch(b);
+    }
+    for (const auto &lane : lanes) {
+      addScratch(lane.logits);
+      addScratch(lane.pendingContextHidden);
+      for (const auto &s : lane.states) {
+        for (const auto &h : s.history) addScratch(h);
+        addScratch(s.memory);
+      }
+    }
+    stepScratch = std::make_unique<StepScratch>(backend, std::move(scratchBuffers), [this] {
+      text.initializeConstants();
+      if (encoder) encoder->initializeConstants();
+      if (hasExternalDraft) {
+        auto zeroLinear = [](const ops::LinearScratch &s) {
+          for (const MetalBuffer &b : {s.input, s.sums, s.partials, s.counters, s.rotated, s.loraDown, s.loraRows})
+            if (b) std::memset(b.contents(), 0, b.sizeBytes());
+        };
+        zeroLinear(dflashDecode.linearScratch);
+        zeroLinear(dflashPrefill.linearScratch);
+        auto *invPtr = static_cast<float *>(dflashInvFreq.contents());
+        for (uint32_t dim = 0; dim < SPLASH_DRAFT_ROPE_PAIRS; ++dim)
+          invPtr[dim] = std::pow(dflashLayout.rotaryTheta, -static_cast<float>(dim) / SPLASH_DRAFT_ROPE_PAIRS);
+      }
+      for (uint32_t l = 0; l < numLanes; ++l) resetLane(l);
+    });
+    weightMem = std::make_unique<NemoWeightMemory>(storage, stepScratch.get(), expertStore);
   }
 
   Lane &laneAt(uint32_t index) {
@@ -2303,7 +2403,7 @@ struct NemoChonk::Impl final {
     lane.used = lane.pending = 0;
     lane.batchRowOffset = lane.batchRows = lane.verifyOffset = lane.verifyCount = lane.predSlot = 0;
     lane.lastStartPos = lane.pendingContextStart = lane.pendingContextRows = 0;
-    lane.usedGpuArgmax = lane.hasLogits = lane.hasFiltered = false;
+    lane.usedGpuArgmax = lane.hasLogits = lane.hasFiltered = lane.prevReadoutOnGpu = false;
     lane.pendingDraftCommit = lane.needsDraftRebuild = false;
   }
 
@@ -2405,15 +2505,729 @@ struct NemoChonk::Impl final {
     return b;
   }
 
+  void preparePipelines() {
+    CommandGraph graph(1024);
+    graph.prepareAlternates();
+
+    text.embed(graph, targetIds, weights.embedding, 1u);
+    const ops::WideWriter *sampleWriter = nullptr;
+    const ops::TextMatrix *bf16Wide = nullptr;
+    const ops::TextMatrix *bf16SmallOut = nullptr;
+    const ops::TextMatrix *q8Wide = nullptr;
+    const ops::TextMatrix *q8Unpack = nullptr;
+    const ops::TextMatrix *gateDownMat = nullptr;
+    const ops::TextMatrix *qHeadsMat = nullptr;
+    const ops::TextMatrix *kvIndexKBf16 = nullptr;
+    const ops::TextMatrix *kvIndexKQ8 = nullptr;
+    const Delta *sampleDelta = nullptr;
+    const ops::SparseWeights *sampleSparse = nullptr;
+    const ops::LatentWeights *sampleRouted = nullptr;
+    const FeedForward *sampleFfn = nullptr;
+
+    auto noteMatrix = [&](const ops::TextMatrix &m) {
+      if (!m.values || m.inputs != config.text.dim) return;
+      if (m.isQ8()) {
+        if (!q8Wide && m.outputs <= 7168u && m.outputs % 64u == 0u) q8Wide = &m;
+        if (!q8Unpack && m.outputs <= 4096u && m.outputs % 128u == 0u && m.inputs % 128u == 0u) q8Unpack = &m;
+      } else {
+        if (!bf16Wide && m.outputs <= 7168u && m.outputs % 128u == 0u) bf16Wide = &m;
+        if (!bf16SmallOut && m.outputs % 64u != 0u && m.outputs <= 7168u) bf16SmallOut = &m;
+      }
+    };
+    auto noteSparse = [&](const ops::SparseWeights &s) {
+      if (!sampleSparse) sampleSparse = &s;
+      noteMatrix(s.q);
+      noteMatrix(s.k);
+      noteMatrix(s.v);
+      noteMatrix(s.indexQ);
+      noteMatrix(s.indexK);
+      noteMatrix(s.heads);
+      if (s.qHeads.values && !qHeadsMat) qHeadsMat = &s.qHeads;
+      if (s.kvIndexK.values) {
+        if (s.kvIndexK.isQ8() && !kvIndexKQ8) kvIndexKQ8 = &s.kvIndexK;
+        if (!s.kvIndexK.isQ8() && !kvIndexKBf16) kvIndexKBf16 = &s.kvIndexK;
+      }
+    };
+    auto noteRouted = [&](const ops::LatentWeights &r) {
+      if (!sampleRouted) sampleRouted = &r;
+      noteMatrix(r.gate);
+      noteMatrix(r.down);
+      if (r.gateDown.values && !gateDownMat) gateDownMat = &r.gateDown;
+    };
+
+    for (const auto &layer : weights.layers) {
+      if (layer.mixer) {
+        if (!sampleWriter) sampleWriter = &layer.mixer->writer;
+        if (const auto *d = std::get_if<Delta>(&layer.mixer->attention)) {
+          if (!sampleDelta) sampleDelta = d;
+          noteMatrix(d->input);
+        } else {
+          noteSparse(std::get<ops::SparseWeights>(layer.mixer->attention));
+        }
+      }
+      if (layer.ffn) {
+        if (!sampleFfn) sampleFfn = &*layer.ffn;
+        noteMatrix(layer.ffn->up);
+        if (layer.ffn->shortcut) noteRouted(layer.ffn->shortcut->weights);
+      }
+    }
+    if (hasPredictor) {
+      noteSparse(weights.predictor.attention);
+      noteMatrix(weights.predictor.up);
+      noteRouted(weights.predictor.routed);
+    }
+
+    // Wide HyperConnection read/write kernels.
+    text.read(graph, weights.readout, text.input, 1u);
+    text.readPair(graph, weights.readout, text.shortcut, weights.readout, text.input, 1u);
+    if (sampleWriter) {
+      text.write(graph, *sampleWriter, 1u);
+      text.writeRead(graph, *sampleWriter, weights.readout, text.input, 1u);
+      text.writeReadPair(graph, *sampleWriter, weights.readout, text.shortcut, weights.readout, text.input, 1u);
+    }
+
+    // Projection row classes across BF16 and Q8 matrices present in the checkpoint.
+    const uint32_t maxSmallRows = std::min(capacity, 8u);
+    auto prepareProjectMatrix = [&](const ops::TextMatrix &m, bool tryUnpack) {
+      for (uint32_t r = 1; r <= maxSmallRows; ++r) {
+        text.project(graph, m, text.input, text.delta.packed, r, false, ops::TextEpilogue::None);
+        text.project(graph, m, text.input, text.delta.packed, r, false, ops::TextEpilogue::Relu2);
+        text.project(graph, m, text.input, text.delta.packed, r, false, ops::TextEpilogue::Add);
+        text.project(graph, m, text.input, text.delta.packed, r, true, ops::TextEpilogue::None);
+      }
+      if (capacity >= 9u) {
+        text.project(graph, m, text.input, text.delta.packed, 9u, false);
+        text.project(graph, m, text.input, text.delta.packed, 9u, true);
+        if (m.isQ8()) {
+          auto unpadded = backend.view(text.input, 0, uint64_t{9u} * m.inputs * 2u);
+          text.project(graph, m, unpadded, text.delta.packed, 9u, false);
+        }
+      }
+      if (capacity >= 16u) {
+        text.project(graph, m, text.input, text.delta.packed, 16u, false);
+        text.project(graph, m, text.input, text.delta.packed, 16u, true);
+      }
+      if (capacity >= 32u) text.project(graph, m, text.input, text.delta.packed, 32u, false);
+      if (tryUnpack && capacity >= 2048u) text.project(graph, m, text.input, text.delta.packed, 2048u, false);
+    };
+    if (bf16Wide) prepareProjectMatrix(*bf16Wide, false);
+    if (bf16SmallOut && capacity >= 9u) text.project(graph, *bf16SmallOut, text.input, text.delta.packed, 9u, false);
+    if (q8Wide) prepareProjectMatrix(*q8Wide, q8Unpack == q8Wide);
+    if (q8Unpack && q8Unpack != q8Wide && capacity >= 2048u)
+      text.project(graph, *q8Unpack, text.input, text.delta.packed, 2048u, false);
+    text.project(graph, weights.output, batchReadout, batchLogits, 1u, true);
+    // A verify past 8 rows takes the head's FP32 tiles, the 16-row one from 9
+    // rows and the 64-row one from 128, when that many verify rows fit.
+    if (weights.output.isQ8())
+      for (const uint32_t rows : {9u, 128u})
+        if (rows <= numLanes * verifyRows && rows <= capacity)
+          text.project(graph, weights.output, draftHidden, batchLogits, rows, true);
+
+    for (uint32_t r = 1; r <= maxSmallRows; ++r) {
+      if (gateDownMat)
+        text.projectSplitF32Bf16(graph, *gateDownMat, text.shortcut, text.delta.packed, text.input,
+                                 sampleRouted->gate.outputs, sampleRouted->down.outputs, r);
+      if (qHeadsMat)
+        text.projectSplit2(graph, *qHeadsMat, text.input, text.delta.packed, text.update, sampleSparse->q.outputs,
+                           sampleSparse->heads.outputs, r);
+      if (kvIndexKBf16)
+        text.projectSplit3(graph, *kvIndexKBf16, text.input, text.update, text.shortcut, text.prediction,
+                           sampleSparse->k.outputs, sampleSparse->v.outputs, sampleSparse->indexK.outputs, r);
+      if (kvIndexKQ8)
+        text.projectSplit3(graph, *kvIndexKQ8, text.input, text.update, text.shortcut, text.prediction,
+                           sampleSparse->k.outputs, sampleSparse->v.outputs, sampleSparse->indexK.outputs, r);
+    }
+    if (sampleFfn && capacity >= 9u) text.dense(graph, sampleFfn->up, sampleFfn->down, 9u);
+
+    // DeltaProduct single-lane (decode + prefill) and batched multi-lane kernels.
+    if (sampleDelta && !lanes[0].states.empty()) {
+      ops::DeltaProduct::add(graph, sampleDelta->weights, lanes[0].states[0], sliceDelta(0, 1u), 1u, false,
+                             config.text.gdpHeads, config.decayLowerBound);
+      if (capacity >= 17u)
+        ops::DeltaProduct::add(graph, sampleDelta->weights, lanes[0].states[0], sliceDelta(0, 17u), 17u, false,
+                               config.text.gdpHeads, config.decayLowerBound);
+      if (numLanes > 1u && capacity >= 2u) {
+        std::array<ops::DeltaBatchLane, 2> deltaLanes{
+            ops::DeltaBatchLane{&lanes[0].states[0], 0u, 1u, false},
+            ops::DeltaBatchLane{&lanes[1].states[0], 1u, 1u, false},
+        };
+        ops::DeltaProduct::addBatch(graph, sampleDelta->weights, deltaLanes, sliceDelta(0, 2u), 2u,
+                                    config.text.gdpHeads, config.decayLowerBound);
+      }
+    }
+
+    // Routed MoE kernels (skip addLoad so warmup performs zero SSD I/O).
+    if (sampleRouted) {
+      for (const uint32_t r : {1u, 2u, 17u, 128u}) {
+        if (r > capacity) break;
+        text.routedPrepare(graph, *sampleRouted, r);
+        text.routedExecute(graph, *sampleRouted, r);
+      }
+    }
+
+    // Sparse attention and SparseSelect (dense, split MQA, unsharded & sharded top-k, batched).
+    if (sampleSparse && !history.empty()) {
+      auto prepAttn = [&](uint32_t pos, uint32_t rows) {
+        if (rows <= capacity && uint64_t{pos} + rows <= context)
+          text.attention(graph, *sampleSparse, history[0], pos, rows, ops::SparsePass::Target);
+      };
+      prepAttn(0u, 1u);
+      prepAttn(SPARSE_MQA_SPLIT_KEYS, 1u);
+      prepAttn(SPARSE_KEYS, 1u);
+      prepAttn(SPARSE_KEYS, 2u);
+      prepAttn(SPARSE_KEYS, 16u);
+      prepAttn(8192u, 1u);
+      if (numLanes > 1u && capacity >= 2u) {
+        auto prepAttnBatch = [&](uint32_t pos) {
+          if (uint64_t{pos} + 1u > context) return;
+          const std::array<ops::AttentionLane, 2> two{
+              ops::AttentionLane{0u, 1u, pos, lanes[0].pages},
+              ops::AttentionLane{1u, 1u, pos, lanes[1].pages},
+          };
+          text.attention(graph, *sampleSparse, history[0], two, ops::SparsePass::Target);
+        };
+        prepAttnBatch(0u);
+        prepAttnBatch(SPARSE_KEYS);
+        prepAttnBatch(8192u);
+      }
+    }
+
+    // Head argmax, logits argmax/filter, row copy, and row gather.
+    ops::RowCopy::add(graph, text.input, {0u, config.text.dim, 0u}, batchReadout, {0u, config.text.dim, 0u}, 1u,
+                      config.text.dim);
+    text.gatherRows(graph, batchReadout, gatherIndices, draftHidden, 1u);
+    text.projectArgmax(graph, weights.output, batchReadout, batchGreedyIds, 1u, TEXT_ALLOW_ALL);
+    text.logitsArgmax(graph, batchLogits, verifyRowMasks, batchGreedyIds, 1u, vocabulary);
+    text.filterLogits(graph, batchLogits, filterRowParams, filterSummaries, filterTgSums, filterCandidates, 1u,
+                      vocabulary);
+
+    // Built-in MTP predictor and 2-bit proxy draft head.
+    if (hasPredictor) {
+      text.packVerifyIds(graph, anchorIds, draftIds, packVerifyMeta, targetIds, 1u);
+      text.packMtpCacheRows(graph, targetIds, batchReadout, prevReadouts, packCacheMeta, mtpCacheTokens, mtpCacheHidden,
+                            1u, 1u);
+      text.packProxyRows(graph, weights.output, proxyHead, proxyPackPairs, 1u, false, 0u);
+      text.proposeProxy(graph, weights.output, proxyHead, text.prediction, draftRowParams, draftIds, proxySampleDist,
+                        1u);
+      const ops::AttentionLane predLane{0u, 1u, 0u, lanes[0].pages};
+      text.predict(graph, weights.predictor, history.back(), mtpCacheTokens, weights.embedding, mtpCacheHidden,
+                   {&predLane, 1}, true);
+    }
+
+    // External DFlash2 draft kernels (context prefill/rebuild + decode for 1..numLanes).
+    if (hasExternalDraft) {
+      ops::RowCopy::add(graph, text.input, {0u, WIDE_WIDTH, 0u}, capturedHiddenBuf, {0u, tapCols, 0u}, 1u, WIDE_WIDTH);
+      text.packDFlashVerifyIds(graph, dflashSelector.treeTokens, dflashSelector.treeSizes, packVerifyMeta, targetIds, 1u);
+      ops::RoPE::addDraftRangeTables(graph, dflashInvFreq, dflashPrefill.ropeCos, dflashPrefill.ropeSin, 1u, 0u,
+                                     ExecutionLimits::prefillTokenBudget);
+      ops::RoPE::addTables(graph, {}, dflashDraftPositions, {}, dflashInvFreq, {}, {}, dflashDecode.ropeCos,
+                           dflashDecode.ropeSin,
+                           {.target_rows = 0, .draft_rows = SPLASH_TARGET_VERIFY_ROWS, .target_scale = 1.0f},
+                           numLanes * SPLASH_TARGET_VERIFY_ROWS);
+      if (weights.embedding.isQ8()) {
+        text.embedRowsQ8(graph, dflashInputTokens, weights.embedding, dflashDecode.hidden[0], dflashLayout.queryRows);
+      } else {
+        ops::Embedding::add(graph, dflashInputTokens,
+                            ops::EmbeddingWeights(vocabulary, WIDE_WIDTH, {weights.embedding.values, GGUF_FMT_BF16}),
+                            dflashDecode.hidden[0], dflashLayout.queryRows);
+      }
+      for (uint32_t P = 1u; P <= numLanes; ++P) {
+        std::vector<MetalBuffer> ringKeys(P), ringValues(P);
+        for (uint32_t layer = 0; layer < dflashLayout.layers; ++layer) {
+          for (uint32_t p = 0; p < P; ++p) {
+            ringKeys[p] = lanes[p].draftRing->layers()[layer].keys;
+            ringValues[p] = lanes[p].draftRing->layers()[layer].values;
+          }
+          dflashDecode.rings[layer] = ops::laneTable({ringKeys, ringValues});
+        }
+        std::array<uint32_t, maximumLanes> cacheLengths{};
+        std::array<std::span<const uint32_t>, maximumLanes> emptyTokens{};
+        std::array<ops::DraftTreeLane, maximumLanes> trees{};
+        for (uint32_t p = 0; p < P; ++p) {
+          cacheLengths[p] = 1u;
+          trees[p] = {.anchor = 0u,
+                      .depth = 1u,
+                      .chain = 0u,
+                      .children = 1u,
+                      .calibration = {},
+                      .temperature = 0.0f,
+                      .noise = 0u};
+        }
+        dflash->addMaskRows(graph, dflashDecode.hidden[0], P);
+        ops::DraftAttention::writeLengths(dflashLengths, {cacheLengths.data(), P},
+                                          dflashPlans->draftAttention(dflashLayout.attentionShape(), P));
+        dflash->addLayers(graph, dflashDecode, P, dflashLengths);
+        const DFlashDraftStep dStep =
+            dflash->step({cacheLengths.data(), P}, {emptyTokens.data(), P}, {trees.data(), P});
+        dflash->addHead(graph, dflashDecode, dStep);
+        dflash->addSelection(graph, dflashSelector, dStep);
+      }
+      const uint32_t prefillMax =
+          std::min({capacity, ExecutionLimits::draftContextTokens, ExecutionLimits::prefillTokenBudget});
+      for (const uint32_t rows : dflashPrefillWarmupRows(backend.capabilities(), prefillMax)) {
+        DFlashPrefillBuffers preBufs = dflashPrefill;
+        preBufs.capturedTargetHidden = capturedHiddenBuf;
+        const DFlashPrefillSpan span{0u, rows, 0u, lanes[0].draftRing->layers(), lanes[0].draftWindow->buffer()};
+        dflash->addContextPrefill(graph, preBufs, rows, {&span, 1}, {});
+        if (rows == prefillMax)
+          dflash->addContextRebuild(graph, dflashPrefill, lanes[0].draftWindow->buffer(),
+                                    lanes[0].draftRing->layers(), rows, 0u);
+      }
+    }
+
+    // Pixtral vision encoder and residual injection.
+    if (encoder) {
+      ops::Pixtral::inject(graph, batchReadout, text.streams, 0u, 1u, config.text.dim);
+      encoder->encode(graph, {2u, 2u}, text.input, batchReadout);
+    }
+
+    backend.preparePipelines(graph.dispatches());
+    if (expertStore) {
+      // Trigger MetalBackend's awake host-step spin check (host_step_wait)
+      // before serving begins so the first streamed request compiles zero
+      // pipelines. Uses one 1-row scratch embed with a no-op awake host step.
+      static_cast<uint32_t *>(targetIds.contents())[0] = 0;
+      metal::CommandGraph awakeGraph(2);
+      text.embed(awakeGraph, targetIds, weights.embedding, 1u);
+      metal::EventStep step;
+      step.before = 0;
+      step.kind = metal::EventStep::Kind::Host;
+      step.gpu = metal::HostStepGpu::Awake;
+      step.work = [] {};
+      (void)backend.submitCommandAsync(metal::Command{awakeGraph.dispatches(), {&step, 1}}).wait();
+    }
+  }
+
+  metal::CommandTicket forwardPrefillGroup(std::span<const LaneSubmit> batch, metal::CommandCompletion completion,
+                                           uint32_t totalRows) {
+    struct StreamsGuard {
+      MetalBuffer &slot;
+      const MetalBuffer &base;
+      ~StreamsGuard() { slot = base; }
+    } restoreStreams{text.streams, chunkStreams[0]};
+
+    struct ChunkPart {
+      size_t batchIndex = 0;
+      uint32_t lane = 0;
+      uint32_t rowOffset = 0;
+      uint32_t rows = 0;
+      uint32_t startPos = 0;
+      bool isLaneLast = false;
+      uint32_t capSkip = 0;
+      uint32_t capRows = 0;
+      uint32_t capDstRow = 0;
+    };
+    struct ChunkPlan {
+      uint32_t rows = 0;
+      std::vector<ChunkPart> parts;
+      std::vector<ops::AttentionLane> targetLanes;
+      MetalBuffer targetIdView;
+    };
+
+    std::array<uint32_t, maximumLanes> laneCapBase{};
+    std::array<uint32_t, maximumLanes> laneCapStartPos{};
+    std::array<uint32_t, maximumLanes> laneCapNeed{};
+    uint32_t nextCapRow = 0;
+    uint32_t runningOffset = 0;
+    for (const auto &item : batch) {
+      auto &L = lanes[item.lane];
+      const uint32_t rows = static_cast<uint32_t>(item.tokens.size());
+      const auto usedPages = item.pages.first((L.used + rows + kv::kPageTokens - 1) / kv::kPageTokens);
+      std::memcpy(L.pages.contents(), usedPages.data(), usedPages.size_bytes());
+      L.batchRowOffset = runningOffset;
+      L.batchRows = rows;
+      L.lastStartPos = L.used;
+      L.pendingDraftCommit = false;
+      L.pending = 0;
+      L.verifyCount = item.last ? 1u : 0u;
+      L.verifyOffset = 0;
+      L.usedGpuArgmax = false;
+      L.hasLogits = false;
+      L.hasFiltered = false;
+      L.prevReadoutOnGpu = true;
+      L.predSlot = 0;
+      noteProxyTokens(item.tokens);
+      if (hasExternalDraft) {
+        const uint32_t need = std::min(rows, ExecutionLimits::draftContextTokens);
+        laneCapBase[item.lane] = nextCapRow;
+        laneCapStartPos[item.lane] = L.used + (rows - need);
+        laneCapNeed[item.lane] = need;
+        nextCapRow += need;
+      }
+      runningOffset += rows;
+    }
+
+    std::vector<ChunkPlan> chunks;
+    chunks.reserve(prefillChunks);
+    auto *targetIdBase = static_cast<uint32_t *>(targetIds.contents());
+    for (size_t b = 0; b < batch.size(); ++b) {
+      const auto &item = batch[b];
+      const auto &L = lanes[item.lane];
+      uint32_t consumed = 0;
+      const uint32_t laneTotal = static_cast<uint32_t>(item.tokens.size());
+      while (consumed < laneTotal) {
+        if (chunks.empty() || chunks.back().rows == capacity) chunks.emplace_back();
+        auto &ch = chunks.back();
+        const uint32_t cIdx = static_cast<uint32_t>(chunks.size() - 1u);
+        const uint32_t take = std::min(capacity - ch.rows, laneTotal - consumed);
+        const uint32_t startPos = L.used + consumed;
+        const uint32_t endPos = startPos + take;
+        std::memcpy(targetIdBase + uint64_t{cIdx} * capacity + ch.rows, item.tokens.data() + consumed,
+                    uint64_t{take} * 4u);
+        ChunkPart part{};
+        part.batchIndex = b;
+        part.lane = item.lane;
+        part.rowOffset = ch.rows;
+        part.rows = take;
+        part.startPos = startPos;
+        part.isLaneLast = (consumed + take == laneTotal);
+        if (hasExternalDraft && laneCapNeed[item.lane] > 0) {
+          const uint32_t capBegin = laneCapStartPos[item.lane];
+          const uint32_t capEnd = capBegin + laneCapNeed[item.lane];
+          const uint32_t ovBegin = std::max(startPos, capBegin);
+          const uint32_t ovEnd = std::min(endPos, capEnd);
+          if (ovBegin < ovEnd) {
+            part.capSkip = ovBegin - startPos;
+            part.capRows = ovEnd - ovBegin;
+            part.capDstRow = laneCapBase[item.lane] + (ovBegin - capBegin);
+          }
+        }
+        ch.targetLanes.push_back({ch.rows, take, startPos, L.pages});
+        ch.parts.push_back(part);
+        ch.rows += take;
+        consumed += take;
+      }
+    }
+    for (size_t c = 0; c < chunks.size(); ++c) {
+      chunks[c].targetIdView =
+          backend.view(targetIds, uint64_t{c} * capacity * 4u, uint64_t{chunks[c].rows} * 4u);
+    }
+
+    CommandGraph graph(4096);
+    if (hasExternalDraft) {
+      std::array<uint32_t, maximumLanes> batchLanes{};
+      for (size_t b = 0; b < batch.size(); ++b) batchLanes[b] = batch[b].lane;
+      encodePendingDraftContext(graph, {batchLanes.data(), batch.size()});
+    }
+
+    // 1. Embed each chunk into its own FP32 wide-residual stream buffer.
+    for (size_t c = 0; c < chunks.size(); ++c) {
+      const auto &chunk = chunks[c];
+      text.streams = chunkStreams[c];
+      text.embed(graph, chunk.targetIdView, weights.embedding, chunk.rows);
+      for (const auto &part : chunk.parts) {
+        const auto &L = lanes[part.lane];
+        for (const auto &image : L.images) {
+          const auto begin = std::max(part.startPos, image.offset);
+          const auto end = std::min(part.startPos + part.rows, image.offset + image.count);
+          if (begin >= end) continue;
+          auto imgView = backend.view(image.embeddings, uint64_t{begin - image.offset} * rowBytes,
+                                      uint64_t{end - begin} * rowBytes);
+          ops::Pixtral::inject(graph, imgView, text.streams, part.rowOffset + (begin - part.startPos), end - begin,
+                               config.text.dim);
+        }
+      }
+    }
+
+    // 2. Layer-major forward pass: every chunk visits layer L while layer L's
+    // routed experts stay resident in RAM and layer L+1 prefetches ahead.
+    size_t stateIndex = 0, historyIndex = 0;
+    for (size_t layerIdx = 0; layerIdx < weights.layers.size(); ++layerIdx) {
+      const auto &layer = weights.layers[layerIdx];
+      const size_t layerStateIndex = stateIndex;
+      const size_t layerHistoryIndex = historyIndex;
+      const bool hasDelta = layer.mixer && std::holds_alternative<Delta>(layer.mixer->attention);
+      const bool hasSparse = layer.mixer && !hasDelta;
+
+      for (size_t c = 0; c < chunks.size(); ++c) {
+        const auto &chunk = chunks[c];
+        text.streams = chunkStreams[c];
+        const ops::WideWriter *pendingWriter = nullptr;
+        bool inputReady = false;
+        auto emitRead = [&](const ops::WideReader &r, const MetalBuffer &out) {
+          if (pendingWriter) {
+            text.writeRead(graph, *pendingWriter, r, out, chunk.rows);
+            pendingWriter = nullptr;
+          } else {
+            text.read(graph, r, out, chunk.rows);
+          }
+        };
+        auto emitReadPair = [&](const ops::WideReader &ra, const MetalBuffer &outA, const ops::WideReader &rb,
+                                const MetalBuffer &outB) {
+          if (pendingWriter) {
+            text.writeReadPair(graph, *pendingWriter, ra, outA, rb, outB, chunk.rows);
+            pendingWriter = nullptr;
+          } else {
+            text.readPair(graph, ra, outA, rb, outB, chunk.rows);
+          }
+        };
+        auto runMixer = [&](const Mixer &m) {
+          if (const auto *d = std::get_if<Delta>(&m.attention)) {
+            text.project(graph, d->input, text.input, text.delta.packed, chunk.rows);
+            const bool canBatchDelta =
+                chunk.parts.size() > 1 &&
+                std::ranges::all_of(chunk.parts, [](const ChunkPart &p) { return p.rows <= 8; });
+            if (canBatchDelta) {
+              for (size_t first = 0; first < chunk.parts.size(); first += GDP_MAX_BATCH_LANES) {
+                const size_t count = std::min<size_t>(GDP_MAX_BATCH_LANES, chunk.parts.size() - first);
+                std::array<ops::DeltaBatchLane, GDP_MAX_BATCH_LANES> deltaLanes{};
+                for (size_t i = 0; i < count; ++i) {
+                  const auto &part = chunk.parts[first + i];
+                  auto &L = lanes[part.lane];
+                  deltaLanes[i] = {&L.states.at(layerStateIndex), part.rowOffset, part.rows, false};
+                }
+                ops::DeltaProduct::addBatch(graph, d->weights, {deltaLanes.data(), count}, sliceDelta(0, chunk.rows),
+                                            chunk.rows, config.text.gdpHeads, config.decayLowerBound);
+              }
+            } else {
+              for (const auto &part : chunk.parts) {
+                auto &L = lanes[part.lane];
+                const auto laneDelta = sliceDelta(part.rowOffset, part.rows);
+                ops::DeltaProduct::add(graph, d->weights, L.states.at(layerStateIndex), laneDelta, part.rows, false,
+                                       config.text.gdpHeads, config.decayLowerBound);
+              }
+            }
+            text.project(graph, d->output, text.delta.output, text.update, chunk.rows);
+          } else {
+            text.attention(graph, std::get<ops::SparseWeights>(m.attention), history.at(layerHistoryIndex),
+                           chunk.targetLanes, ops::SparsePass::Target);
+          }
+          pendingWriter = &m.writer;
+        };
+
+        if (layer.ffn && layer.ffn->shortcut) {
+          if (layer.mixer) {
+            emitReadPair(layer.ffn->shortcut->reader, text.shortcut, layer.mixer->reader, text.input);
+            inputReady = true;
+          } else {
+            emitReadPair(layer.ffn->shortcut->reader, text.shortcut, layer.ffn->reader, text.input);
+            inputReady = true;
+          }
+        }
+        if (hasExternalDraft) {
+          for (uint32_t slot = 0; slot < 4; ++slot) {
+            if (layerIdx == interiorTapPackedIndices[slot]) {
+              if (!inputReady) {
+                emitRead(layer.mixer ? layer.mixer->reader : layer.ffn->reader, text.input);
+                inputReady = true;
+              }
+              for (const auto &part : chunk.parts) {
+                if (!part.capRows) continue;
+                ops::RowCopy::add(graph, text.input, {part.rowOffset + part.capSkip, WIDE_WIDTH, 0u},
+                                  capturedHiddenBuf, {part.capDstRow, tapCols, slot * WIDE_WIDTH}, part.capRows,
+                                  WIDE_WIDTH);
+              }
+              break;
+            }
+          }
+        }
+        if (layer.ffn && layer.ffn->shortcut && layer.ffn->shortcut->weights.stream) {
+          const auto &ffn = *layer.ffn;
+          const auto &rw = ffn.shortcut->weights;
+          text.routedPrepare(graph, rw, chunk.rows);
+          rw.stream->addLoad(
+              graph, rw.streamLayer, chunk.rows, true, text.routesBuffer(), text.tileDescsBuffer(),
+              [&] {
+                if (layer.mixer) {
+                  const auto &m = *layer.mixer;
+                  if (!inputReady) emitRead(m.reader, text.input);
+                  inputReady = false;
+                  runMixer(m);
+                }
+                if (!inputReady) emitRead(ffn.reader, text.input);
+                text.dense(graph, ffn.up, ffn.down, chunk.rows);
+              },
+              c > 0, totalRows);
+          text.routedExecute(graph, rw, chunk.rows);
+          pendingWriter = &ffn.writer;
+        } else {
+          if (layer.mixer) {
+            const auto &m = *layer.mixer;
+            if (!inputReady) emitRead(m.reader, text.input);
+            inputReady = false;
+            runMixer(m);
+          }
+          if (layer.ffn) {
+            const auto &ffn = *layer.ffn;
+            if (!inputReady) emitRead(ffn.reader, text.input);
+            text.dense(graph, ffn.up, ffn.down, chunk.rows);
+            if (ffn.shortcut) text.routed(graph, ffn.shortcut->weights, chunk.rows, true);
+            pendingWriter = &ffn.writer;
+          }
+        }
+        if (pendingWriter) {
+          text.write(graph, *pendingWriter, chunk.rows);
+          pendingWriter = nullptr;
+        }
+      }
+
+      if (hasDelta) ++stateIndex;
+      if (hasSparse) ++historyIndex;
+    }
+
+    // 3. Readout per chunk + MTP cache fill + prevReadouts & final head rows.
+    bool anyReadout = hasExternalDraft;
+    uint32_t totalVerifyRows = 0;
+    bool allLastGpuArgmax = true;
+    bool anyGpuArgmax = false;
+    bool anyGpuFilter = false;
+    bool sameAllowMask = true;
+    uint32_t commonAllowMask = 0;
+    for (const auto &item : batch) {
+      auto &L = lanes[item.lane];
+      if (item.last || L.predict) anyReadout = true;
+      if (!item.last) continue;
+      L.verifyOffset = totalVerifyRows;
+      totalVerifyRows += L.verifyCount;
+      const bool laneGpuArgmax = item.options.allowMask != 0 && item.options.invTemperature == 0.0f;
+      if (laneGpuArgmax) {
+        anyGpuArgmax = true;
+        if (!commonAllowMask) commonAllowMask = item.options.allowMask;
+        else if (commonAllowMask != item.options.allowMask) sameAllowMask = false;
+      } else {
+        allLastGpuArgmax = false;
+        if (item.options.gpuFilterLogits && item.options.invTemperature > 0.0f) anyGpuFilter = true;
+      }
+    }
+
+    if (anyReadout) {
+      for (size_t c = 0; c < chunks.size(); ++c) {
+        const auto &chunk = chunks[c];
+        text.streams = chunkStreams[c];
+        text.read(graph, weights.readout, batchReadout, chunk.rows);
+        if (hasExternalDraft) {
+          for (const auto &part : chunk.parts) {
+            if (!part.capRows) continue;
+            ops::RowCopy::add(graph, batchReadout, {part.rowOffset + part.capSkip, WIDE_WIDTH, 0u}, capturedHiddenBuf,
+                              {part.capDstRow, tapCols, 4u * WIDE_WIDTH}, part.capRows, WIDE_WIDTH);
+          }
+        } else {
+          std::vector<ops::AttentionLane> cacheLanes;
+          cacheLanes.reserve(chunk.parts.size());
+          auto *cacheMetaPtr = static_cast<uint32_t *>(packCacheMeta.contents()) + c * numLanes * 4u;
+          uint32_t cacheDstOff = 0;
+          uint32_t maxCacheCount = 0;
+          for (const auto &part : chunk.parts) {
+            const auto &L = lanes[part.lane];
+            const uint32_t skip = part.startPos ? 0u : 1u;
+            if (!L.predict || part.rows <= skip) continue;
+            const uint32_t count = part.rows - skip;
+            const uint32_t idx = static_cast<uint32_t>(cacheLanes.size());
+            cacheMetaPtr[idx * 4u + 0u] = cacheDstOff;
+            cacheMetaPtr[idx * 4u + 1u] = part.rowOffset;
+            cacheMetaPtr[idx * 4u + 2u] = count;
+            cacheMetaPtr[idx * 4u + 3u] = (skip << 31) | part.lane;
+            cacheLanes.push_back({cacheDstOff, count, part.startPos + skip - 1u, L.pages});
+            cacheDstOff += count;
+            maxCacheCount = std::max(maxCacheCount, count);
+          }
+          if (!cacheLanes.empty()) {
+            auto metaView = backend.view(packCacheMeta, uint64_t{c} * numLanes * 16u, uint64_t{numLanes} * 16u);
+            text.packMtpCacheRows(graph, chunk.targetIdView, batchReadout, prevReadouts, metaView, mtpCacheTokens,
+                                  mtpCacheHidden, maxCacheCount, static_cast<uint32_t>(cacheLanes.size()));
+            text.predict(graph, weights.predictor, history.back(), mtpCacheTokens, weights.embedding, mtpCacheHidden,
+                         cacheLanes, true);
+          }
+        }
+        for (const auto &part : chunk.parts) {
+          const auto &item = batch[part.batchIndex];
+          const auto &L = lanes[part.lane];
+          const uint32_t lastRow = part.rowOffset + part.rows - 1u;
+          if (L.predict || part.isLaneLast) {
+            ops::RowCopy::add(graph, batchReadout, {lastRow, config.text.dim, 0u}, prevReadouts,
+                              {part.lane, config.text.dim, 0u}, 1u, config.text.dim);
+          }
+          if (part.isLaneLast && item.last) {
+            ops::RowCopy::add(graph, batchReadout, {lastRow, config.text.dim, 0u}, draftHidden,
+                              {L.verifyOffset, config.text.dim, 0u}, 1u, config.text.dim);
+          }
+        }
+      }
+    }
+
+    // Restore base stream buffer before LM head scratch ops (projectArgmax/logitsArgmax/filterLogits).
+    text.streams = chunkStreams[0];
+
+    if (totalVerifyRows > 0) {
+      const MetalBuffer &headIn = draftHidden;
+      if (allLastGpuArgmax && totalVerifyRows <= 8) {
+        if (sameAllowMask) {
+          text.projectArgmax(graph, weights.output, headIn, batchGreedyIds, totalVerifyRows, commonAllowMask);
+        } else {
+          std::array<uint32_t, 8> masks{};
+          for (const auto &item : batch) {
+            if (!item.last) continue;
+            const auto &L = lanes[item.lane];
+            for (uint32_t r = 0; r < L.verifyCount; ++r) masks[L.verifyOffset + r] = item.options.allowMask;
+          }
+          text.projectArgmax(graph, weights.output, headIn, batchGreedyIds, totalVerifyRows, 0u, masks);
+        }
+        for (const auto &item : batch)
+          if (item.last) lanes[item.lane].usedGpuArgmax = true;
+      } else {
+        text.project(graph, weights.output, headIn, batchLogits, totalVerifyRows, true);
+        auto *maskPtr = static_cast<uint32_t *>(verifyRowMasks.contents());
+        auto *fPtr = static_cast<TextLogitsFilterRow *>(filterRowParams.contents());
+        for (const auto &item : batch) {
+          if (!item.last) continue;
+          auto &L = lanes[item.lane];
+          L.hasLogits = true;
+          const bool laneGpuArgmax = item.options.allowMask != 0 && item.options.invTemperature == 0.0f;
+          const bool laneGpuFilter = !laneGpuArgmax && item.options.gpuFilterLogits && item.options.invTemperature > 0.0f;
+          if (laneGpuArgmax) L.usedGpuArgmax = true;
+          if (laneGpuFilter) L.hasFiltered = true;
+          const uint32_t mask = item.options.allowMask ? item.options.allowMask : TEXT_ALLOW_ALL;
+          for (uint32_t r = 0; r < L.verifyCount; ++r) {
+            maskPtr[L.verifyOffset + r] = mask;
+            fPtr[L.verifyOffset + r] =
+                laneGpuFilter ? TextLogitsFilterRow{mask, item.options.invTemperature, item.options.filterCutoffOffset, 1u}
+                              : TextLogitsFilterRow{TEXT_ALLOW_ALL, 0.0f, 0.0f, 0u};
+          }
+        }
+        if (anyGpuArgmax)
+          text.logitsArgmax(graph, batchLogits, verifyRowMasks, batchGreedyIds, totalVerifyRows, vocabulary);
+        if (anyGpuFilter)
+          text.filterLogits(graph, batchLogits, filterRowParams, filterSummaries, filterTgSums, filterCandidates,
+                            totalVerifyRows, vocabulary);
+      }
+    }
+
+    if (hasExternalDraft) {
+      for (const auto &item : batch) {
+        const auto &L = lanes[item.lane];
+        const uint32_t need = laneCapNeed[item.lane];
+        if (!need) continue;
+        const uint32_t startPos = laneCapStartPos[item.lane];
+        const uint64_t srcOffset = uint64_t{laneCapBase[item.lane]} * tapRowBytes;
+        ops::RoPE::addDraftRangeTables(graph, dflashInvFreq, dflashPrefill.ropeCos, dflashPrefill.ropeSin, need,
+                                       startPos, ExecutionLimits::prefillTokenBudget);
+        DFlashPrefillBuffers preBufs = dflashPrefill;
+        preBufs.capturedTargetHidden =
+            backend.view(capturedHiddenBuf, srcOffset, capturedHiddenBuf.sizeBytes() - srcOffset);
+        const DFlashPrefillSpan span{0u, need, startPos, L.draftRing->layers(), L.draftWindow->buffer()};
+        dflash->addContextPrefill(graph, preBufs, need, {&span, 1}, {});
+      }
+    }
+
+    auto ticket = backend.submitCommandAsync(graph.command(), std::move(completion));
+    for (const auto &item : batch) lanes[item.lane].used += lanes[item.lane].batchRows;
+    return ticket;
+  }
+
   metal::CommandTicket forwardBatch(std::span<const LaneSubmit> batch, metal::CommandCompletion completion,
                                     Phase phase) {
     if (batch.empty() || batch.size() > numLanes) throw std::invalid_argument("invalid NemoChonk batch size");
+    const bool allowPrefillGroup =
+        phase == Phase::Prefill && prefillChunks > 1u &&
+        std::ranges::all_of(batch, [](const LaneSubmit &it) { return !it.proposals && !it.externalProposals; });
+    const uint32_t maxBatchRows = allowPrefillGroup ? (capacity * prefillChunks) : capacity;
     uint32_t totalRows = 0;
-    uint32_t seenMask = 0;
+    // One bit a lane: a 32-bit mask wraps at lane 32 on arm64.
+    std::bitset<maximumLanes> seenMask;
     for (const auto &item : batch) {
-      if (item.lane >= numLanes || (seenMask & (1u << item.lane)))
+      if (item.lane >= numLanes || seenMask.test(item.lane))
         throw std::invalid_argument("invalid or duplicate NemoChonk lane");
-      seenMask |= 1u << item.lane;
+      seenMask.set(item.lane);
       const auto &L = lanes[item.lane];
       const uint32_t maxPropLimit = hasExternalDraft ? SPLASH_DRAFT_PROPOSAL_TOKENS : predictionDepth;
       const bool canPropose = hasExternalDraft || (hasPredictor && L.predict);
@@ -2422,7 +3236,7 @@ struct NemoChonk::Impl final {
           (item.proposals && (!canPropose || !L.used || !item.last || item.tokens.size() != 1)) ||
           (item.externalProposals && (!L.used || !item.last || item.tokens.size() != 1 + item.externalProposals)))
         throw std::invalid_argument("invalid prediction command");
-      if (item.tokens.size() > capacity - totalRows || item.proposals > capacity - totalRows - item.tokens.size())
+      if (item.tokens.size() > maxBatchRows - totalRows || item.proposals > maxBatchRows - totalRows - item.tokens.size())
         throw std::invalid_argument("NemoChonk batch exceeds workspace capacity");
       const uint32_t rows = static_cast<uint32_t>(item.tokens.size()) + item.proposals;
       const size_t neededPages = (L.used + rows + kv::kPageTokens - 1) / kv::kPageTokens;
@@ -2434,6 +3248,9 @@ struct NemoChonk::Impl final {
         throw std::invalid_argument("invalid NemoChonk cache page");
       totalRows += rows;
     }
+
+    if (allowPrefillGroup && totalRows > capacity)
+      return forwardPrefillGroup(batch, std::move(completion), totalRows);
 
     // Reject the whole batch before writing IDs or leaving any lane pending.
     auto *targetIdPtr = static_cast<uint32_t *>(targetIds.contents());
@@ -2455,6 +3272,7 @@ struct NemoChonk::Impl final {
       L.usedGpuArgmax = false;
       L.hasLogits = false;
       L.hasFiltered = false;
+      L.prevReadoutOnGpu = false;
       L.predSlot = 0;
       noteProxyTokens(item.tokens);
       totalRows += rows;
@@ -2579,14 +3397,21 @@ struct NemoChonk::Impl final {
         }
         const uint32_t activeP = static_cast<uint32_t>(predLanes.size());
         auto inIds = backend.view(draftIds, uint64_t{j} * P * 4, uint64_t{activeP} * 4);
-        auto outIds = backend.view(draftIds, uint64_t{j + 1} * P * 4, uint64_t{activeP} * 4);
         text.predict(graph, weights.predictor, history.back(), inIds, weights.embedding,
                      j ? text.prediction : draftHidden, predLanes, false);
-        auto rpView = backend.view(draftRowParams, uint64_t{j} * numLanes * sizeof(TextDraftRowParams),
-                                   uint64_t{activeP} * sizeof(TextDraftRowParams));
-        auto distView = backend.view(proxySampleDist, uint64_t{j} * numLanes * sizeof(TextProxySampleDist),
-                                     uint64_t{activeP} * sizeof(TextProxySampleDist));
-        text.proposeProxy(graph, weights.output, proxyHead, text.prediction, rpView, outIds, distView, activeP);
+        // The proxy head's scratch holds HybridText::proxyRows rows: a wider
+        // batch proposes in consecutive groups (the encoder runs them in order).
+        for (uint32_t first = 0; first < activeP; first += ops::HybridText::proxyRows) {
+          const uint32_t count = std::min(ops::HybridText::proxyRows, activeP - first);
+          auto rpView = backend.view(draftRowParams, (uint64_t{j} * numLanes + first) * sizeof(TextDraftRowParams),
+                                     uint64_t{count} * sizeof(TextDraftRowParams));
+          auto distView = backend.view(proxySampleDist,
+                                       (uint64_t{j} * numLanes + first) * sizeof(TextProxySampleDist),
+                                       uint64_t{count} * sizeof(TextProxySampleDist));
+          auto outIds = backend.view(draftIds, (uint64_t{j + 1} * P + first) * 4, uint64_t{count} * 4);
+          auto rows = backend.view(text.prediction, uint64_t{first} * rowBytes, uint64_t{count} * rowBytes);
+          text.proposeProxy(graph, weights.output, proxyHead, rows, rpView, outIds, distView, count);
+        }
       }
       text.packVerifyIds(graph, anchorIds, draftIds, packVerifyMeta, targetIds, P);
     }
@@ -2636,14 +3461,18 @@ struct NemoChonk::Impl final {
             batch.size() > 1 &&
             std::ranges::all_of(batch, [&](const LaneSubmit &it) { return lanes[it.lane].batchRows <= 8; });
         if (canBatchDelta) {
-          std::array<ops::DeltaBatchLane, 8> deltaLanes{};
-          for (size_t i = 0; i < batch.size(); ++i) {
-            auto &L = lanes[batch[i].lane];
-            deltaLanes[i] = {&L.states.at(stateIndex), L.batchRowOffset, L.batchRows, L.pending != 0};
+          // The batch kernels take at most GDP_MAX_BATCH_LANES lanes: a wider
+          // batch runs as consecutive groups over the same rows.
+          for (size_t first = 0; first < batch.size(); first += GDP_MAX_BATCH_LANES) {
+            const size_t count = std::min<size_t>(GDP_MAX_BATCH_LANES, batch.size() - first);
+            std::array<ops::DeltaBatchLane, GDP_MAX_BATCH_LANES> deltaLanes{};
+            for (size_t i = 0; i < count; ++i) {
+              auto &L = lanes[batch[first + i].lane];
+              deltaLanes[i] = {&L.states.at(stateIndex), L.batchRowOffset, L.batchRows, L.pending != 0};
+            }
+            ops::DeltaProduct::addBatch(graph, d->weights, {deltaLanes.data(), count}, sliceDelta(0, totalRows),
+                                        totalRows, config.text.gdpHeads, config.decayLowerBound);
           }
-          ops::DeltaProduct::addBatch(graph, d->weights, {deltaLanes.data(), batch.size()},
-                                      sliceDelta(0, totalRows), totalRows, config.text.gdpHeads,
-                                      config.decayLowerBound);
         } else {
           for (const auto &item : batch) {
             auto &L = lanes[item.lane];
@@ -2884,11 +3713,19 @@ struct NemoChonk::Impl final {
 
 NemoChonk::NemoChonk(MetalBackend &backend, const std::filesystem::path &directory, uint32_t context, uint32_t chunk,
                      uint32_t imagePatches, uint32_t lanes, bool quantizeTrunk, NemoExpertStreaming expertStreaming,
-                     std::optional<std::filesystem::path> draftDirectory)
+                     std::optional<std::filesystem::path> draftDirectory, uint32_t prefillChunks)
     : impl_(std::make_unique<Impl>(backend, directory, context, chunk, imagePatches, lanes, quantizeTrunk,
-                                   expertStreaming, std::move(draftDirectory))) {}
+                                   expertStreaming, std::move(draftDirectory), prefillChunks)) {}
 
 NemoChonk::~NemoChonk() = default;
+std::vector<uint32_t> NemoChonk::dflashPrefillWarmupRows(const DeviceCapabilities &device, uint32_t maxRows) {
+  if (!maxRows) return {};
+  std::vector<uint32_t> rows = ops::ExecutionPlans(device, ops::Int8Activations::Off).prefillRowClasses(std::nullopt);
+  std::erase_if(rows, [&](uint32_t r) { return !r || r > maxRows; });
+  if (std::ranges::find(rows, maxRows) == rows.end()) rows.push_back(maxRows);
+  return rows;
+}
+void NemoChonk::preparePipelines() { impl_->preparePipelines(); }
 WeightMemory &NemoChonk::weightMemory() noexcept { return *impl_->weightMem; }
 std::span<ElasticPool *const> NemoChonk::pools() noexcept { return impl_->elasticPools; }
 std::optional<ExpertStoreStats> NemoChonk::expertStoreStats() const {
@@ -2900,10 +3737,6 @@ bool NemoChonk::hasPredictor() const noexcept { return impl_->hasPredictor; }
 bool NemoChonk::hasExternalDraft() const noexcept { return impl_->hasExternalDraft; }
 uint32_t NemoChonk::maxProposals() const noexcept {
   return impl_->hasExternalDraft ? SPLASH_DRAFT_PROPOSAL_TOKENS : (impl_->hasPredictor ? predictionDepth : 0u);
-}
-metal::AllocationResult NemoChonk::growExpertChunk(const metal::AllocationAdmission &admit) {
-  if (!impl_->expertStore) return {};
-  return impl_->expertStore->growTowardCap(admit);
 }
 uint64_t NemoChonk::visionArenaBytes() const noexcept { return impl_->encoder ? impl_->encoder->arenaBytes() : 0; }
 uint32_t NemoChonk::lanes() const noexcept { return impl_->numLanes; }
@@ -3076,10 +3909,13 @@ void NemoChonk::commit(uint32_t acceptedProposals, uint32_t laneIndex, bool copy
 void NemoChonk::finishStep(uint32_t laneIndex, bool copyLogits) {
   auto &L = impl_->laneAt(laneIndex);
   if (!L.batchRows) return;
-  const auto *srcReadout = static_cast<const uint8_t *>(impl_->batchReadout.contents()) +
-                           uint64_t{L.batchRowOffset + L.batchRows - 1} * impl_->rowBytes;
-  auto *dstReadout = static_cast<uint8_t *>(impl_->prevReadouts.contents()) + uint64_t{laneIndex} * impl_->rowBytes;
-  std::memcpy(dstReadout, srcReadout, impl_->rowBytes);
+  if (!L.prevReadoutOnGpu) {
+    const auto *srcReadout = static_cast<const uint8_t *>(impl_->batchReadout.contents()) +
+                             uint64_t{L.batchRowOffset + L.batchRows - 1} * impl_->rowBytes;
+    auto *dstReadout = static_cast<uint8_t *>(impl_->prevReadouts.contents()) + uint64_t{laneIndex} * impl_->rowBytes;
+    std::memcpy(dstReadout, srcReadout, impl_->rowBytes);
+  }
+  L.prevReadoutOnGpu = false;
   if (impl_->hasExternalDraft && L.pendingDraftCommit) {
     const uint32_t count = std::min(L.batchRows, Impl::verifyRows);
     const uint32_t srcRow = L.batchRowOffset + (L.batchRows - count);
@@ -3180,7 +4016,7 @@ void NemoChonk::restoreState(uint32_t laneIndex, uint32_t boundary, std::span<co
   L.pending = 0;
   L.predict = predict && impl_->hasPredictor;
   L.batchRowOffset = L.batchRows = L.verifyOffset = L.verifyCount = L.predSlot = 0;
-  L.usedGpuArgmax = L.hasLogits = L.hasFiltered = false;
+  L.usedGpuArgmax = L.hasLogits = L.hasFiltered = L.prevReadoutOnGpu = false;
 }
 
 void NemoChonk::copyPage(uint32_t from, uint32_t to) {

@@ -152,14 +152,14 @@ void printUsage(std::string_view executable) {
       "usage: " + command +
       " serve-native MODEL_DIRECTORY"
       " MAX_CONTEXT|auto MAX_MEMORY_BYTES|auto [MAX_CACHE_DISK_BYTES]"
-      " [--kv-format int8|bf16|nvfp4] [--state-format fp32|bf16] [--cached-states int8|exact] [--decode-share SHARE]"
+      " [--kv-format int8|bf16|nvfp4|q4_gs32_zpf16] [--state-format fp32|bf16] [--cached-states int8|exact] [--decode-share SHARE]"
       " [--decode-gap MS] [--gpu-share PERCENT]"
       " [--max-image-patches PATCHES] [--max-video-bytes BYTES] [--persistent-cache on|off] [--cache-dir DIRECTORY]"
       " [--max-cache-disk-writes BYTES] [--cache-history-spacing TOKENS]"
       " [--idle-release SECONDS|off] [--idle-sleep prevent|allow] [--ane on|off]"
       " [--activations auto|bf16] [--weights original|auto] [--relaunch-context TOKENS]"
       " [--ple-memory BYTES|auto|off] [--ple-file-cache on|off|auto]"
-      " [--expert-memory BYTES|auto|off] [--sparse-kv-memory BYTES|auto]"
+      " [--expert-memory BYTES|auto|off] [--expert-file-cache on|off] [--sparse-kv-memory BYTES|auto]"
       " [--kv-spill always] [--verify-rows auto|all]"
       " [--max-concurrent-requests REQUESTS]");
   writeStderrLine("       " + command + " model-check mlx-affine none|safetensors CONFIG [SHARDS] [DRAFT_CONFIG]");
@@ -248,6 +248,7 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.resources.pleMemory = arguments.pleMemory;
   config.resources.pleFileCache = arguments.pleFileCache;
   config.resources.expertMemory = arguments.expertMemory;
+  config.resources.expertFileCache = arguments.expertFileCache;
   config.resources.sparseKvMemory = arguments.sparseKvMemory;
   config.resources.kvSpillAlways = arguments.kvSpillAlways;
   config.resources.verifyRows = arguments.verifyRows;
@@ -334,7 +335,8 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   const auto limit = EngineMemoryPolicy::hardBudgetBytes(device.recommendedMaxWorkingSetBytes,
                                                          resources.maximumMemoryBytes, physical);
   MemoryGovernor governor(backend, limit, EngineMemoryPolicy::hostAvailableReserveBytes(physical),
-                          EngineMemoryPolicy::hostSpareReserveBytes(physical), resources.hostMemory, 0);
+                          EngineMemoryPolicy::hostSpareReserveBytes(physical), resources.hostMemory,
+                          model::kPipelineReserveBytes + model::kRuntimeOverheadReserveBytes);
   governor.setPressure(resources.memoryPressure());
   auto admit = governor.allocationAdmission();
   std::unique_ptr<ResidentModel> target;
@@ -345,10 +347,9 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   const std::optional<std::filesystem::path> draftDir =
       std::filesystem::is_directory(draftPath) ? std::optional{draftPath} : std::nullopt;
   const bool externalDraft = draftDir.has_value();
-  const bool hasVision = core.maxImagePatches != 0;
   ResidentModel::ExpertStreaming expertStreaming{};
   const uint64_t residentBytes =
-      ResidentModel::requiredBytes(targetDir, context, lanes, q8Trunk, 0, externalDraft, hasVision);
+      ResidentModel::requiredBytes(targetDir, context, lanes, q8Trunk, 0, externalDraft, core.maxImagePatches);
   const uint64_t minExperts = ResidentModel::minimumExpertMemoryBytes(targetDir);
   const uint64_t allExperts = ResidentModel::totalExpertMemoryBytes(targetDir);
   const uint64_t charged = governor.snapshot().chargedBytes;
@@ -362,16 +363,20 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
         throw UsageError("--expert-memory needs at least " + std::to_string((minExperts + (1ULL << 20) - 1) >> 20) +
                          " MiB for " + std::string(ResidentModel::family));
       if (resources.expertMemory.bytes < allExperts)
-        expertStreaming = {.memoryBytes = resources.expertMemory.bytes, .floorBytes = resources.expertMemory.bytes};
+        expertStreaming = {.memoryBytes = resources.expertMemory.bytes,
+                           .floorBytes = resources.expertMemory.bytes,
+                           .fileCache = resources.expertFileCache};
       break;
     case StreamedSetting::Mode::Auto:
       if (residentBytes > budget) {
         const uint64_t nonExpert =
-            ResidentModel::nonExpertBytes(targetDir, context, lanes, q8Trunk, externalDraft, hasVision);
+            ResidentModel::nonExpertBytes(targetDir, context, lanes, q8Trunk, externalDraft, core.maxImagePatches, true);
         if (budget < nonExpert + minExperts)
           throw UsageError("resident target needs at least " + std::to_string((nonExpert + minExperts) >> 20) +
                            " MiB with streamed experts (budget " + std::to_string(budget >> 20) + " MiB)");
-        expertStreaming = {.memoryBytes = std::min(budget - nonExpert, allExperts), .floorBytes = 0};
+        expertStreaming = {.memoryBytes = std::min(budget - nonExpert, allExperts),
+                           .floorBytes = 0,
+                           .fileCache = resources.expertFileCache};
       }
       break;
   }
@@ -386,7 +391,8 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
                                 minExperts, expertStreaming.memoryBytes))
             : 0;
     const auto bytes =
-        ResidentModel::requiredBytes(targetDir, context, lanes, q8Trunk, startupExpertBytes, externalDraft, hasVision);
+        ResidentModel::requiredBytes(targetDir, context, lanes, q8Trunk, startupExpertBytes, externalDraft,
+                                     core.maxImagePatches);
     const auto result = admit(bytes, [&] {
       target = std::make_unique<ResidentModel>(backend, targetDir, context, core.maxImagePatches, lanes, quantizeTrunk,
                                                expertStreaming, draftDir);
@@ -394,10 +400,6 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
     if (!result)
       throw UsageError("resident target needs " + std::to_string(bytes >> 20) + " MiB: " +
                        metal::allocationFailureName(result.failure));
-    while (const auto stats = target->expertStoreStats()) {
-      if (!stats->growUnitBytes) break;
-      if (!target->growExpertChunk(admit)) break;
-    }
   }
   governor.ledger().close(claim);
   for (model::ElasticPool *elastic : target->pools()) governor.ledger().addPool(*elastic);
@@ -429,6 +431,8 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
                               .loopMaxTickMilliseconds = transport.maxTickMilliseconds(),
                               .streamedExperts = target->expertStoreStats()});
   });
+  target->preparePipelines();
+  governor.growToTargets(loop.monotonicMilliseconds(), resources.memoryPressure());
   backend.beginServing();
   transport.setControlHandler([&] { return control.run(resources.memoryPressure()); });
   loop.announceReady({.maxConcurrentRequests = lanes, .maxContextTokens = context, .vision = core.maxImagePatches != 0,
