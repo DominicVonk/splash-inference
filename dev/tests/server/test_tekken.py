@@ -15,7 +15,7 @@ from dev.tests import server_fixtures as fixtures
 from dev.tests.server.test_images import png_bytes
 from dev.tests.tool_output import Reader, put, streamed_arguments, tool_policy
 from server import images, tool_schema
-from server.chat_format import TEKKEN
+from server.chat_format import TEKKEN, TEKKEN_AFTER_TOOL
 from server.dialects import scoring
 from server.errors import APIError
 from server.tekken import Tekken
@@ -300,6 +300,73 @@ class TekkenTest(unittest.TestCase):
             [dict(role="system", tools=[tool]), dict(role="user", content="Weather?")]
         )
         self.assertEqual(list(job.prompt_tokens).count(5), 1)
+
+    def test_answer_keeps_newlines_after_reasoning(self):
+        for chat_format, prefix in ((TEKKEN, ""), (TEKKEN_AFTER_TOOL, "[THINK]")):
+            for answer in ("\nsaid", "\n\nsaid"):
+                text = prefix + "why\n[/THINK]" + answer
+                for size in (1, 5, len(text)):
+                    reader = Reader(None, chat_format=chat_format, thinking=not prefix)
+                    pieces = (text[i : i + size] for i in range(0, len(text), size))
+                    reasoning, content, calls, _ = reader.read(pieces)
+                    self.assertEqual((reasoning, content, calls), ("why\n", answer, []))
+
+    def test_whole_call_validation_before_streaming_deltas(self):
+        policy = tool_policy({"weather": dict(type="object")})
+        header = "[TOOL_CALLS]weather[ARGS]"
+        args = '{"city":"Rome"}'
+        good = header + args
+        reader = Reader(policy, chat_format=TEKKEN, streaming=True)
+        self.assertEqual(put(reader, good, 1), [])
+        content, calls, owed = reader.finish()
+        self.assertEqual((content, len(calls), streamed_arguments(owed)), ("", 1, args))
+
+        for body in (
+            "",
+            '{"city":"Rome',
+            args + "}",
+            args + " and then",
+            '{"city":"a[ARGS]b"}',
+            "Rome",
+            '["Rome"]',
+        ):
+            bad = header + body
+            for size in (1, 7, None):
+                for streaming in (False, True):
+                    with self.subTest(body=body, size=size, streaming=streaming):
+                        reader = Reader(policy, chat_format=TEKKEN, streaming=streaming)
+                        put(reader, good + bad + good, size)
+                        content, calls, _ = reader.finish()
+                        self.assertEqual(content, bad)
+                        self.assertEqual(
+                            [call["function"]["arguments"] for call in calls],
+                            [args, args],
+                        )
+                        self.assertEqual(streamed_arguments(reader.events), args + args)
+                        self.assertEqual(reader.rejections, ["invalid_arguments"])
+
+        for text in ("[TOOL_CALLS]weather", "[TOOL_CALLS]weather" + args):
+            reader = Reader(policy, chat_format=TEKKEN)
+            put(reader, text, 1)
+            self.assertEqual(reader.finish()[:2], (text, []))
+        for end in range(len("[TOOL_CALLS]"), len(good) + 1):
+            reader = Reader(policy, chat_format=TEKKEN, streaming=True)
+            put(reader, good[:end], 3)
+            content, calls, _ = reader.finish(incomplete=True)
+            complete = end == len(good)
+            self.assertEqual((content, len(calls)), ("", int(complete)))
+            self.assertEqual(reader.rejections, [] if complete else ["cut"])
+
+    def test_render_defers_prompt_decode_unless_requested(self):
+        messages = [dict(role="user", content="Hello")]
+        with mock.patch.object(
+            self.tokenizer, "decode", wraps=self.tokenizer.decode
+        ) as decode:
+            self.assertGreater(len(self.prepare(messages).prompt_tokens), 0)
+            decode.assert_not_called()
+            rendered = self.tokenizer.render_unthinking(messages, fixtures.FOREVER)
+            self.assertIn("Hello", rendered.text)
+            decode.assert_called_once()
 
     def test_nested_arguments_and_consecutive_calls_at_every_byte(self):
         first = json.dumps({"inner": [{"data": 'x"}{\\'}]})
