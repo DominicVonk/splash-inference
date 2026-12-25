@@ -324,11 +324,14 @@ class TekkenTest(unittest.TestCase):
         for body in (
             "",
             '{"city":"Rome',
+            '{"city":"[TOOL_CALLS]weather[ARGS]{}"',
+            '{"city":"[TOOL_CALLS]weather[ARGS]{}" oops}',
+            '{"city":}',
             args + "}",
             args + " and then",
-            '{"city":"a[ARGS]b"}',
+            args + "[ARGS]{}",
             "Rome",
-            '["Rome"]',
+            '["[TOOL_CALLS]weather[ARGS]{}"]',
         ):
             bad = header + body
             for size in (1, 7, None):
@@ -349,6 +352,7 @@ class TekkenTest(unittest.TestCase):
             reader = Reader(policy, chat_format=TEKKEN)
             put(reader, text, 1)
             self.assertEqual(reader.finish()[:2], (text, []))
+        good = header + '{"city":"[TOOL_CALLS]weather[ARGS]{}"}'
         for end in range(len("[TOOL_CALLS]"), len(good) + 1):
             reader = Reader(policy, chat_format=TEKKEN, streaming=True)
             put(reader, good[:end], 3)
@@ -356,6 +360,27 @@ class TekkenTest(unittest.TestCase):
             complete = end == len(good)
             self.assertEqual((content, len(calls)), ("", int(complete)))
             self.assertEqual(reader.rejections, [] if complete else ["cut"])
+
+    def test_call_markers_in_json_strings_are_argument_text(self):
+        policy = tool_policy({"edit": dict(type="object")})
+        header = "[TOOL_CALLS]edit[ARGS]"
+        second = '{"path":"next"}'
+        for value in ("[ARGS]", "[TOOL_CALLS]", 'x"}[TOOL_CALLS]foo[ARGS]{}\\'):
+            first = json.dumps({"path": "server/tekken.py", "content": [value]})
+            text = header + first + header + second
+            for size in (None, 1, 7):
+                for streaming in (False, True):
+                    with self.subTest(value=value, size=size, streaming=streaming):
+                        reader = Reader(policy, chat_format=TEKKEN, streaming=streaming)
+                        events = put(reader, text, size)
+                        content, calls, owed = reader.finish()
+                        self.assertEqual(content, "")
+                        self.assertEqual(reader.rejections, [])
+                        self.assertEqual(
+                            [c["function"]["arguments"] for c in calls], [first, second]
+                        )
+                        self.assertEqual(streamed_arguments(events), first)
+                        self.assertEqual(streamed_arguments(owed), second)
 
     def test_render_defers_prompt_decode_unless_requested(self):
         messages = [dict(role="user", content="Hello")]

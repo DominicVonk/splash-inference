@@ -181,6 +181,53 @@ def _arguments_object(text):
     return isinstance(_json_value(text, depth=1), dict)
 
 
+class _ObjectBoundary:
+    """A bare object's call ends at the next opening outside a JSON string.
+    Even after the last brace, keep any trailing text for whole-call validation."""
+
+    def __init__(self):
+        self.depth = 0
+        self.quoted = self.escaped = False
+        self.quoted_open = None
+
+    def read(self, text, opening, parts):
+        """Append this call's text to parts, returning the rest and whether another call opens."""
+        ready, held = hold_partial(text, opening)
+        start = 0
+        for i, char in enumerate(ready):
+            if self.escaped:
+                self.escaped = False
+                continue
+            if char == opening[0] and ready.startswith(opening, i):
+                parts.append(ready[start:i])
+                if not self.quoted:
+                    return text[i:], True
+                start = i
+                self.quoted_open = len(parts)
+            if self.quoted:
+                self.escaped = char == "\\"
+                self.quoted = char != '"'
+                continue
+            if self.quoted_open is not None and not char.isspace():
+                # A broken call may leave its string open into the next
+                # object's first key. Recover only if that key's opening
+                # quote cannot be the end of the string.
+                if char not in ":,]}":
+                    rest = "".join(parts[self.quoted_open :]) + text[start:]
+                    if rest.partition('"')[0].rstrip().endswith("{"):
+                        del parts[self.quoted_open :]
+                        return rest, True
+                self.quoted_open = None
+            if char in "{[":
+                self.depth += 1
+            elif char in "}]" and self.depth:
+                self.depth -= 1
+            elif char == '"' and self.depth:
+                self.quoted = True
+        parts.append(ready[start:])
+        return held, False
+
+
 def convert_value(text, types):
     """A parameter's text as the JSON it spells, if that is of a declared type or no
     declared type is a string; otherwise the text. `types` must hold at least one."""
@@ -543,7 +590,6 @@ class OutputReader:
         arguments = "".join(self.argument_fragments)
         readable = _arguments_object(arguments)
         if self.syntax.arguments == "object":
-            readable = readable and self.syntax.name_close not in arguments
             if cut and not readable:
                 return
             arguments = arguments.strip()
@@ -755,22 +801,20 @@ class OutputReader:
             self._not_a_call(events)
             return True
         self.pending = self.pending.removeprefix(close)
-        self.state = "object" if self.syntax.arguments == "object" else "body_prefix"
+        if self.syntax.arguments == "object":
+            self.state = "object"
+            self.object_boundary = _ObjectBoundary()
+        else:
+            self.state = "body_prefix"
         return True
 
     def _read_object(self, events):
-        # There is no closing tag. Hold the entire object until another call
-        # opens or output ends: a streamed prefix cannot be retracted.
-        opening = self.syntax.call_open
-        end = self.pending.find(opening)
-        if end < 0:
-            ready, self.pending = hold_partial(self.pending, opening)
-            self.argument_fragments.append(ready)
-            return False
-        self.argument_fragments.append(self.pending[:end])
-        self.pending = self.pending[end:]
-        self._finish_call(events)
-        return True
+        self.pending, ended = self.object_boundary.read(
+            self.pending, self.syntax.call_open, self.argument_fragments
+        )
+        if ended:
+            self._finish_call(events)
+        return ended
 
     def _read_body_prefix(self, events):
         """Arguments stream if the object is laid out as the template writes it; any other is
