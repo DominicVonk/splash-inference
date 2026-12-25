@@ -149,6 +149,7 @@ public:
                      const metal::MetalBuffer &out2Buf, uint32_t out0, uint32_t out1, uint32_t out2,
                      uint32_t rows) const;
   void dense(metal::CommandGraph &graph, const TextMatrix &up, const TextMatrix &down, uint32_t rows) const;
+  [[nodiscard]] bool concurrentDecode(uint32_t rows) const noexcept;
   void routedPrepare(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows, bool isPrefill = false) const;
   void routedExecute(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows, bool isPrefill = false) const;
   void routed(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows, bool isPrefill = false) const;
@@ -207,14 +208,19 @@ public:
   DeltaProductBuffers delta;
 
 private:
+  bool projectFfn(metal::CommandGraph &graph, const TextMatrix &matrix, const metal::MetalBuffer &x,
+                  const metal::MetalBuffer &out, uint32_t rows, TextEpilogue epilogue) const;
+
   metal::MetalBackend &backend_;
   DenseLinear linear_;
   uint32_t capacity_, context_;
   bool int8Activations_;
+  metal::MetalBuffer tokenInt8_, groupedInt8_;
   metal::MetalBuffer zeros_, expanded_, latent_, logits_, routes_, grouped_, tileDescs_, groupedLatent_, scales_,
       expertHidden_, expertOut_, routedOut_, unpacked_;
   metal::MetalBuffer queries_, keys_, values_, indexQ_, indexK_, indexHeads_, scores_, positions_;
   metal::MetalBuffer selectScratch_, mqaPartials_, mqaMeta_;
+  metal::MetalBuffer decodeSharedExpanded_, decodeExpertHidden_, decodePacked_;
   metal::MetalBuffer proxyXHalf_, proxyXBias_, proxyCandVal_, proxyCandRow_;
   std::vector<metal::MetalBuffer> scratch_;
 };

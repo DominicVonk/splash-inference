@@ -2,6 +2,7 @@
 
 #include "MetalBackend.hpp"
 
+#include <algorithm>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -112,6 +113,35 @@ public:
     ComputeDispatch copy = dispatches_.back();
     copy.pipelineName = std::move(pipeline.value);
     dispatches_.push_back(std::move(copy));
+  }
+
+  // Run one ordered chain beside the dispatches up to barrier(). The two
+  // chains must be independent; neither may contain event or host steps.
+  template <class Work> void concurrent(Work work) {
+    if (parallel_) throw std::logic_error("nested concurrent dispatches");
+    parallel_ = Parallel{dispatches_.size(), std::nullopt, events_.size()};
+    work();
+    parallel_->middle = dispatches_.size();
+  }
+  [[nodiscard]] bool inConcurrentBranch() const noexcept { return parallel_ && !parallel_->middle; }
+  [[nodiscard]] bool hasConcurrentWork() const noexcept { return parallel_ && parallel_->middle; }
+
+  void barrier() {
+    if (!hasConcurrentWork()) return;
+    const auto [first, split, events] = *parallel_;
+    const size_t middle = *split;
+    parallel_.reset();
+    if (events_.size() != events) throw std::logic_error("concurrent work adds dispatches only");
+    // Pair the tail of the first chain with the second. A buffer barrier
+    // separates successive pairs, so each chain keeps its producer/consumer
+    // order. The first dispatch after the join waits on both final writes.
+    const size_t pairs = std::min(middle - first, dispatches_.size() - middle);
+    for (size_t i = 0; i < pairs; ++i) {
+      auto dst = dispatches_.begin() + (middle - pairs + 2 * i + 1);
+      auto src = dispatches_.begin() + (middle + i);
+      std::rotate(dst, src, src + 1);
+      dst->concurrentWithPrevious = true;
+    }
   }
 
   // Signals once all earlier work has completed.
@@ -227,6 +257,12 @@ private:
   std::vector<EventStep> events_;
   // The host step whose beside dispatches are open (hostBeside).
   std::optional<size_t> openHost_;
+  struct Parallel {
+    size_t first;
+    std::optional<size_t> middle;
+    size_t events;
+  };
+  std::optional<Parallel> parallel_;
   bool preparesAlternates_ = false;
 };
 

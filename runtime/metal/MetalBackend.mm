@@ -1809,6 +1809,9 @@ struct MetalBackend::Impl {
                 const auto encode = [&](std::span<const PreparedDispatch> dispatches,
                                         std::span<const PreparedTable> tables,
                                         std::span<const EventStep> events) {
+                    const bool concurrent = std::ranges::any_of(dispatches, [](const PreparedDispatch &item) {
+                        return item.source->concurrentWithPrevious;
+                    });
                     id<MTLComputeCommandEncoder> encoder = nil;
                     auto step = events.begin();
                     size_t joinAt = 0;
@@ -1865,11 +1868,15 @@ struct MetalBackend::Impl {
                         const PreparedDispatch &item = dispatches[index];
                         const ComputeDispatch &dispatch = *item.source;
                         if (!encoder) {
-                            encoder = [command computeCommandEncoder];
+                            encoder = concurrent
+                                ? [command computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+                                : [command computeCommandEncoder];
                             if (!encoder) {
                                 failEncoding("unable to create Metal compute encoder");
                             }
                             encoderResidency.begin(encoder);
+                        } else if (concurrent && !dispatch.concurrentWithPrevious) {
+                            [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
                         }
                         [encoder setComputePipelineState:item.pipeline];
                         for (const BufferBinding &binding : dispatch.buffers) {

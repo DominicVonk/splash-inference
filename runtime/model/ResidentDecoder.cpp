@@ -684,9 +684,11 @@ std::unique_ptr<StateRestore> ResidentDecoder::beginRestore(uint64_t id, uint32_
                                                             std::function<void()>) {
   auto it = sequences_.find(id);
   const auto *nemo = dynamic_cast<const NemoCompositeState *>(state.get());
-  if (it == sequences_.end() || !it->second->lane || laneOwner_[*it->second->lane] != id || !nemo)
+  if (it == sequences_.end() || !it->second->lane || laneOwner_[*it->second->lane] != id || !nemo ||
+      boundary > it->second->lookup.tokens().size())
     throw std::logic_error("invalid resident composite state restore");
-  model_.restoreState(*it->second->lane, boundary, nemo->slot->bytes, model_.hasPredictor());
+  model_.restoreState(*it->second->lane, it->second->lookup.tokens().first(boundary), nemo->slot->bytes,
+                      model_.hasPredictor());
   return {};
 }
 
