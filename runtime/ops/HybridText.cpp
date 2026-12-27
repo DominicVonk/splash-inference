@@ -20,6 +20,8 @@ namespace {
 constexpr uint32_t kQuery = SPARSE_QUERY_HEADS * SPARSE_MQA_WIDTH;
 constexpr uint32_t kIndex = SPARSE_INDEX_HEADS * SPARSE_INDEX_WIDTH;
 constexpr uint32_t kScoreRows = 64;
+constexpr uint32_t kFallbackRows = SPARSE_LITETOPK_MIN_ROWS;
+static_assert(kFallbackRows * SPARSE_LITETOPK_MAX_WAVES >= SPARSE_LITETOPK_MAX_ROWS);
 
 uint32_t mqaSplitCount(uint32_t maxKeys, uint32_t rows) noexcept {
   if (rows > 16u || maxKeys <= SPARSE_MQA_SPLIT_KEYS) return 1u;
@@ -125,7 +127,13 @@ HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t con
   const uint64_t projectionStart = int8Activations_ ? scoreStart : offset;
   if (projectionStart < deltaOutputStart)
     unpacked_ = backend.view(expertHidden_, projectionStart, deltaOutputStart - projectionStart);
-  selectScratch_ = bytes(SparseSelect::scratchBytes(std::min(rows, kScoreRows), SPARSE_KEYS));
+  uint64_t selectBytes = SparseSelect::scratchBytes(std::min(rows, kScoreRows), SPARSE_KEYS);
+  if (int8Activations_ && context > SPARSE_LITETOPK_MIN_STRIDE && rows >= SPARSE_LITETOPK_MIN_ROWS) {
+    selectBytes = std::max(selectBytes,
+                           SparseSelect::liteScratchBytes(std::min(rows, SPARSE_LITETOPK_MAX_ROWS),
+                                                          kFallbackRows, SPARSE_KEYS));
+  }
+  selectScratch_ = bytes(selectBytes);
   const uint64_t mqaSlots = uint64_t{std::min<uint32_t>(rows, 16u)} * SPARSE_MQA_MAX_SPLITS;
   mqaPartials_ = bytes(mqaSlots * SPARSE_QUERY_HEADS * SPARSE_MQA_WIDTH * 4);
   mqaMeta_ = bytes(mqaSlots * SPARSE_QUERY_HEADS * 8);
@@ -623,7 +631,7 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
 }
 
 void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const SparseHistory &cache,
-                           std::span<const AttentionLane> lanes, SparsePass pass) const {
+                           std::span<const AttentionLane> lanes, SparsePass pass, bool prefill) const {
   if (lanes.empty()) throw std::invalid_argument("empty sparse attention batch");
   uint32_t totalRows = 0;
   bool anySparse = false;
@@ -790,8 +798,12 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
       const uint32_t end = lane.position + lane.rows;
       if (end <= SPARSE_KEYS) continue;
       const uint32_t dense = lane.position < SPARSE_KEYS ? SPARSE_KEYS - lane.position : 0;
-      for (uint32_t first = dense; first < lane.rows; first += kScoreRows) {
-        const uint32_t count = std::min(kScoreRows, lane.rows - first);
+      for (uint32_t first = dense; first < lane.rows;) {
+        const uint32_t remaining = lane.rows - first;
+        const uint32_t liteCount = std::min(SPARSE_LITETOPK_MAX_ROWS, remaining);
+        const bool runLite = prefill && int8Index && remaining >= SPARSE_LITETOPK_MIN_ROWS &&
+                             lane.position + first + liteCount > SPARSE_LITETOPK_MIN_STRIDE;
+        const uint32_t count = runLite ? liteCount : std::min(kScoreRows, remaining);
         const uint32_t stride = lane.position + first + count;
         const uint32_t rowBase = lane.rowOffset + first;
         auto part = [&](const MetalBuffer &b, uint32_t bytes) {
@@ -806,12 +818,23 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
             graph.add("quantize_index_q", {indexQ_, qCodes, qScales},
                       {totalRows * SPARSE_INDEX_HEADS, 1, 1}, {32, 1, 1});
           }
+          if (runLite) {
+            SparseSelect::addLiteTopK(
+                backend_, graph, part(qCodes, kIndex), cache.index, cache.indexScales,
+                part(indexHeads_, SPARSE_INDEX_HEADS * 2), part(qScales, SPARSE_INDEX_HEADS * 4), lane.pages,
+                scores_, part(positions_, SPARSE_KEYS * 4), selectScratch_,
+                {lane.position + first, count, stride, SPARSE_KEYS, slotBias, kFallbackRows});
+            if (graph.preparesAlternates()) graph.alternate("score_i8_64");
+            first += count;
+            continue;
+          }
           graph.add("score_i8_64",
                     {part(qCodes, kIndex), cache.index, cache.indexScales, part(indexHeads_, SPARSE_INDEX_HEADS * 2),
                      scores_, lane.pages},
                     SparseRows{lane.position + first, count, stride, 1, slotBias},
                     {(stride + 63) / 64, (count + 15) / 16, 1}, {128, 1, 1});
           graph.alsoBind(part(qScales, SPARSE_INDEX_HEADS * 4));
+          if (graph.preparesAlternates()) SparseSelect::addLiteTopKAlternates(graph);
         } else if (count >= 16) {
           graph.add("sparse_token_scores_prefill",
                     {part(expanded_, kIndex * 2), cache.index, cache.indexScales,
@@ -833,6 +856,7 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
         }
         SparseSelect::add(graph, scores_, part(positions_, SPARSE_KEYS * 4), count,
                           {lane.position + first, stride, SPARSE_KEYS, 1, 0}, selectScratch_);
+        first += count;
       }
     }
   }

@@ -3186,7 +3186,7 @@ struct NemoChonk::Impl final {
             text.project(graph, d->output, text.delta.output, text.update, chunk.rows);
           } else {
             text.attention(graph, std::get<ops::SparseWeights>(m.attention), history.at(layerHistoryIndex),
-                           chunk.targetLanes, ops::SparsePass::Target);
+                           chunk.targetLanes, ops::SparsePass::Target, true);
           }
           pendingWriter = &m.writer;
         };
@@ -3680,7 +3680,7 @@ struct NemoChonk::Impl final {
         text.project(graph, d->output, text.delta.output, text.update, totalRows);
       } else {
         text.attention(graph, std::get<ops::SparseWeights>(m.attention), history.at(historyIndex++), targetLanes,
-                       ops::SparsePass::Target);
+                       ops::SparsePass::Target, isPrefillStep);
       }
       pendingWriter = &m.writer;
     };

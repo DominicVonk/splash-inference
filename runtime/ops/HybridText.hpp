@@ -158,7 +158,7 @@ public:
   void attention(metal::CommandGraph &graph, const SparseWeights &weights, const SparseHistory &cache,
                  uint32_t offset, uint32_t rows, SparsePass pass = SparsePass::Target) const;
   void attention(metal::CommandGraph &graph, const SparseWeights &weights, const SparseHistory &cache,
-                 std::span<const AttentionLane> lanes, SparsePass pass = SparsePass::Target) const;
+                 std::span<const AttentionLane> lanes, SparsePass pass = SparsePass::Target, bool prefill = false) const;
   void predict(metal::CommandGraph &graph, const PredictionWeights &weights, const SparseHistory &cache,
                const metal::MetalBuffer &ids, const metal::MetalBuffer &embedding, const metal::MetalBuffer &hidden,
                uint32_t offset, uint32_t rows, bool cacheOnly) const;
